@@ -124,17 +124,24 @@ def stable_identifier(
         A type-prefixed SHA-256 identifier.
 
     Raises:
-        ValueError: If the record type is empty or invalid.
+        ValueError: If the record type is empty or invalid,
+            or if a numeric component is not finite.
         TypeError: If identity components cannot be serialized.
 
     Identical canonical inputs produce identical identifiers.
 
-    Observation timestamps should not be included when identifying
-    a persistent logical fact, because the same fact may be observed
-    more than once.
+    Tuples are normalized into JSON-compatible lists before
+    hashing. This allows immutable action arguments and other
+    structured identity components to be used safely.
 
-    SHA-256 identifiers support deduplication; they do not provide
-    secrecy or authentication.
+    Unsupported Python objects remain rejected.
+
+    Observation timestamps should not be included when
+    identifying a persistent logical fact, because the same
+    fact may be observed more than once.
+
+    SHA-256 identifiers support deduplication; they do not
+    provide secrecy or authentication.
     """
     if (
         not isinstance(record_type, str)
@@ -147,11 +154,13 @@ def stable_identifier(
     ):
         raise ValueError("Invalid record type for identifier.")
 
-    for component in components:
-        _validate_json_value(component)
+    normalized_components = [
+        to_json_compatible(component)
+        for component in components
+    ]
 
     canonical = json.dumps(
-        [record_type, *components],
+        [record_type, *normalized_components],
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
