@@ -1041,3 +1041,178 @@ def test_cli_propagates_nonzero_analysis_status(
     )
 
     assert cli.main([]) == 3
+
+
+# ---------------------------------------------------------------------
+# Trusted discovery-result normalization integration
+# ---------------------------------------------------------------------
+
+
+def _inspection_test_context() -> tuple[EvidenceStore, CollectionContext]:
+    """Build an isolated collection context without host inspection."""
+    store = EvidenceStore()
+    context = CollectionContext(
+        policy=build_default_policy(),
+        evidence_store=store,
+    )
+    return store, context
+
+
+def _inspection_execution(
+    action: InspectionAction,
+    *,
+    stdout: str = "6.8.0-integration\n",
+    status: ActionStatus = ActionStatus.SUCCESS,
+    truncated: bool = False,
+):
+    """Return a synthetic execution record; no command is launched."""
+    from envsight.models import ExecutionRecord
+
+    return ExecutionRecord(
+        identifier=stable_identifier(
+            "integration_inspection_execution",
+            action.identifier,
+            stdout,
+            status.value,
+        ),
+        action_id=action.identifier,
+        status=status,
+        stdout=stdout,
+        output_truncated=truncated,
+    )
+
+
+def test_inspection_consumer_normalizes_successful_kernel_result() -> None:
+    """An approved successful kernel inspection creates grounded facts."""
+    from envsight.inspection_results import InspectionResultConsumer
+
+    store, context = _inspection_test_context()
+    action = make_discovery_action()
+    execution = _inspection_execution(action)
+
+    InspectionResultConsumer(context)(action, execution)
+
+    facts = store.find_facts("local-host", "kernel_release")
+    assert len(facts) == 1
+    assert facts[0].value == "6.8.0-integration"
+    assert facts[0].status == FactStatus.OBSERVED
+    assert facts[0].evidence_ids
+
+    snapshot = store.snapshot()
+    assert any(
+        record.get("source", {}).get("action_id") == action.identifier
+        for record in snapshot["observations"]
+    )
+
+
+def test_inspection_result_drives_recursive_reasoning() -> None:
+    """Newly normalized inspection evidence can activate an inference."""
+    from envsight.inspection_results import InspectionResultConsumer
+
+    store, context = _inspection_test_context()
+    action = make_discovery_action()
+    InspectionResultConsumer(context)(action, _inspection_execution(action))
+
+    def derive(bindings):
+        premise = bindings["kernel"]
+        if premise.value != "6.8.0-integration":
+            return ()
+        return (
+            RuleConclusion(
+                subject=premise.subject,
+                predicate="kernel_inspection_reviewed",
+                value=True,
+            ),
+        )
+
+    registry = RuleRegistry()
+    registry.register(
+        InferenceRule(
+            identifier="integration.inspection_result_reasoning",
+            description="Derive a review marker from inspected kernel metadata.",
+            conditions=(
+                FactCondition(variable="kernel", predicate="kernel_release"),
+            ),
+            evaluator=derive,
+        )
+    )
+    ReasoningEngine(evidence_store=store, registry=registry).run()
+
+    conclusions = store.find_facts("local-host", "kernel_inspection_reviewed")
+    assert len(conclusions) == 1
+    assert conclusions[0].status == FactStatus.DERIVED
+    assert conclusions[0].justification_ids
+
+
+@pytest.mark.parametrize(
+    ("status", "stdout", "truncated"),
+    [
+        (ActionStatus.FAILED, "6.8.0-integration\n", False),
+        (ActionStatus.SUCCESS, "invalid kernel release with spaces\n", False),
+        (ActionStatus.SUCCESS, "6.8.0-integration\n", True),
+        (ActionStatus.SUCCESS, "", False),
+    ],
+)
+def test_inspection_consumer_rejects_unusable_results(
+    status: ActionStatus,
+    stdout: str,
+    truncated: bool,
+) -> None:
+    """Failed, malformed, and truncated outputs create no facts."""
+    from envsight.inspection_results import InspectionResultConsumer
+
+    store, context = _inspection_test_context()
+    action = make_discovery_action()
+    execution = _inspection_execution(
+        action, stdout=stdout, status=status, truncated=truncated
+    )
+
+    InspectionResultConsumer(context)(action, execution)
+
+    assert not store.find_facts("local-host", "kernel_release")
+    assert not store.snapshot()["observations"]
+
+
+def test_inspection_consumer_rejects_action_execution_mismatch() -> None:
+    """An execution record cannot be attributed to a different action."""
+    from dataclasses import replace
+    from envsight.inspection_results import InspectionResultConsumer
+
+    store, context = _inspection_test_context()
+    action = make_discovery_action()
+    execution = replace(
+        _inspection_execution(action),
+        action_id="different-action",
+    )
+
+    InspectionResultConsumer(context)(action, execution)
+    assert not store.snapshot()["observations"]
+
+
+def test_inspection_evidence_is_preserved_in_json_report(
+    report_output_directory: Path,
+) -> None:
+    """Report serialization retains inspected facts and action provenance."""
+    from envsight.inspection_results import InspectionResultConsumer
+
+    store, context = _inspection_test_context()
+    action = make_discovery_action()
+    InspectionResultConsumer(context)(action, _inspection_execution(action))
+
+    dataset = build_dataset(store, run_id="inspection-integration-run")
+    paths = write_reports(dataset, output_root=report_output_directory)
+    payload = report_payload(paths.json_path)
+
+    facts = find_collection(payload, "facts")
+    observations = find_collection(payload, "observations")
+
+    assert any(
+        record.get("predicate") == "kernel_release"
+        and record.get("value") == "6.8.0-integration"
+        for record in facts
+    )
+    assert any(
+        record.get("source", {}).get("action_id") == action.identifier
+        for record in observations
+    )
+
