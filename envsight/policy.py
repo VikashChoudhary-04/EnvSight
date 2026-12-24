@@ -46,7 +46,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Mapping
 
 from .models import (
     InspectionAction,
@@ -617,7 +617,7 @@ class PolicyEngine:
 
 
 def is_path_within_roots(
-    path: str,
+    path: str | os.PathLike[str],
     roots: tuple[str, ...],
     *,
     resolve_symlinks: bool = True,
@@ -626,7 +626,7 @@ def is_path_within_roots(
     Check whether a path belongs to an approved filesystem root.
 
     Parameters:
-        path: Absolute filesystem path to inspect.
+        path: Absolute filesystem path, as a string or Path object.
         roots: Approved absolute root directories.
         resolve_symlinks: Resolve symlinks before comparison.
 
@@ -643,17 +643,27 @@ def is_path_within_roots(
         The collector must also enforce secure file-opening rules,
         file type restrictions, and read budgets at the point of use.
     """
-    if not isinstance(path, str) or not os.path.isabs(path):
+    if not isinstance(path, (str, os.PathLike)):
         return False
 
     try:
-        candidate = Path(path)
+        filesystem_path = os.fspath(path)
+
+        if (
+            not isinstance(filesystem_path, str)
+            or not os.path.isabs(filesystem_path)
+        ):
+            return False
+
+        # Reject explicit parent traversal before normalization.
+        # Resolving a path must not silently authorize traversal.
+        candidate = Path(filesystem_path)
+
+        if ".." in candidate.parts:
+            return False
 
         if resolve_symlinks:
             candidate = candidate.resolve(strict=False)
-        else:
-            if ".." in candidate.parts:
-                return False
 
         for root in roots:
             if not isinstance(root, str) or not os.path.isabs(root):
@@ -661,18 +671,19 @@ def is_path_within_roots(
 
             approved_root = Path(root)
 
-            if resolve_symlinks:
-                approved_root = approved_root.resolve(strict=False)
-            elif ".." in approved_root.parts:
+            if ".." in approved_root.parts:
                 continue
 
-            if candidate == approved_root:
+            if resolve_symlinks:
+                approved_root = approved_root.resolve(strict=False)
+
+            if (
+                candidate == approved_root
+                or candidate.is_relative_to(approved_root)
+            ):
                 return True
 
-            if candidate.is_relative_to(approved_root):
-                return True
-
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, TypeError, ValueError):
         return False
 
     return False
