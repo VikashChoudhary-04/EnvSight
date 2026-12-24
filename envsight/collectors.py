@@ -43,7 +43,7 @@ import threading
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Protocol
 
 from .evidence import EvidenceStore
 from .models import (
@@ -305,7 +305,7 @@ class CollectionContext:
 
     def read_file(
         self,
-        path: str,
+        path: str | os.PathLike[str],
         *,
         category: str,
         max_bytes: int | None = None,
@@ -313,6 +313,9 @@ class CollectionContext:
     ) -> FileReadResult:
         """
         Read one regular file under the configured security policy.
+
+        Both absolute string paths and pathlib.Path objects are
+        accepted. Relative paths and bytes paths are rejected.
 
         The function checks approved roots, rejects sensitive
         filenames by default, and enforces shared byte budgets.
@@ -328,7 +331,12 @@ class CollectionContext:
 
         Collectors must use trusted, narrowly scoped paths.
         """
-        if not isinstance(path, str) or not os.path.isabs(path):
+        # Normalize accepted filesystem path representations before
+        # performing any path validation or file operations.
+        #
+        # os.fspath() converts pathlib.Path objects to strings without
+        # resolving symlinks or modifying the filesystem.
+        if not isinstance(path, (str, os.PathLike)):
             return self._record_file_failure(
                 path=str(path),
                 category=category,
@@ -336,6 +344,33 @@ class CollectionContext:
                 reason="Only absolute filesystem paths are allowed.",
                 blocked=True,
             )
+
+        try:
+            filesystem_path = os.fspath(path)
+        except (TypeError, ValueError, OSError):
+            return self._record_file_failure(
+                path=str(path),
+                category=category,
+                failure=FailureCategory.POLICY_RESTRICTED,
+                reason="Only absolute filesystem paths are allowed.",
+                blocked=True,
+            )
+
+        if (
+            not isinstance(filesystem_path, str)
+            or not os.path.isabs(filesystem_path)
+        ):
+            return self._record_file_failure(
+                path=str(path),
+                category=category,
+                failure=FailureCategory.POLICY_RESTRICTED,
+                reason="Only absolute filesystem paths are allowed.",
+                blocked=True,
+            )
+
+        # From this point onward, use the normalized string
+        # representation consistently in results and diagnostics.
+        path = filesystem_path
 
         limits = self.policy.limits
 
