@@ -1,0 +1,66 @@
+
+# EnvSight — Recursive Environment Intelligence Engine
+#
+# This file defines EnvSight's Python package metadata, installation
+# requirements, command-line entry point, and test configuration.
+#
+# It belongs to the project packaging subsystem. Python build tools
+# read this file when installing EnvSight, while pytest uses its
+# configuration to discover and execute the automated tests.
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "envsight"
+version = "0.1.0"
+description = "Offline-first Linux environment intelligence engine with recursive evidence reasoning and adaptive discovery."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Vikash Choudhary" }
+]
+keywords = [
+    "cybersecurity",
+    "linux",
+    "security-assessment",
+    "environment-discovery",
+    "evidence-correlation",
+    "recursive-reasoning",
+    "privilege-escalation"
+]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+    "Topic :: System :: Systems Administration"
+]
+
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0"
+]
+
+[project.scripts]
+envsight = "envsight.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["envsight*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-ra"
