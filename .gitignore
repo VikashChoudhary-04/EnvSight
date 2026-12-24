@@ -1,0 +1,129 @@
+
+# EnvSight — Recursive Environment Intelligence Engine
+#
+# This file prevents generated, temporary, machine-specific, and
+# potentially sensitive files from being tracked by Git.
+#
+# It belongs to the repository maintenance and security foundation.
+# It protects the source repository without changing EnvSight's
+# collection, reasoning, or reporting behavior.
+
+
+# ------------------------------------------------------------
+# Python bytecode and interpreter caches
+# ------------------------------------------------------------
+
+# Python generates these files automatically when modules run.
+# They are machine-generated and should not be committed.
+__pycache__/
+*.py[cod]
+*$py.class
+
+
+# ------------------------------------------------------------
+# Python packaging and build artifacts
+# ------------------------------------------------------------
+
+# Package builds create distributable files and metadata.
+# These should be regenerated from the source when needed.
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+
+
+# ------------------------------------------------------------
+# Virtual environments
+# ------------------------------------------------------------
+
+# Virtual environments contain locally installed dependencies.
+# Each developer should create their own environment.
+.venv/
+venv/
+env/
+ENV/
+
+
+# ------------------------------------------------------------
+# Test, coverage, and static-analysis caches
+# ------------------------------------------------------------
+
+# Test frameworks and analysis tools generate these files.
+# They are not part of EnvSight's maintained source code.
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.pytype/
+
+
+# ------------------------------------------------------------
+# EnvSight-generated reports
+# ------------------------------------------------------------
+
+# Reports can contain hostnames, usernames, file paths,
+# service details, and other environment-specific information.
+#
+# Exclude the default report directory to prevent accidental
+# publication of potentially sensitive system information.
+envsight-reports/
+
+
+# ------------------------------------------------------------
+# Temporary and local runtime files
+# ------------------------------------------------------------
+
+# Temporary outputs and runtime state are not source files.
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+.cache/
+
+
+# ------------------------------------------------------------
+# Local configuration and secrets
+# ------------------------------------------------------------
+
+# Environment files may contain local configuration or secrets.
+# Ignore them unless a deliberately sanitized example is
+# explicitly reviewed and added to the repository.
+.env
+.env.*
+!.env.example
+
+# Private keys and certificates must not be committed.
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+
+
+# ------------------------------------------------------------
+# Editor and operating-system metadata
+# ------------------------------------------------------------
+
+# These files describe personal editor or desktop settings.
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+
+# ------------------------------------------------------------
+# Local benchmark outputs
+# ------------------------------------------------------------
+
+# Reproducible benchmark code remains tracked, while generated
+# measurements are kept local until reviewed and sanitized.
+benchmarks/results/
