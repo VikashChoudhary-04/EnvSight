@@ -752,7 +752,6 @@ class EvidenceStore:
 
     def find_facts(
         self,
-        *,
         subject: str,
         predicate: str,
         active_only: bool = True,
@@ -760,6 +759,10 @@ class EvidenceStore:
     ) -> tuple[Fact, ...]:
         """
         Find facts using the subject-and-predicate index.
+
+        Subject and predicate accept positional or keyword arguments.
+        Optional filters remain keyword arguments or positional
+        arguments for backward compatibility.
 
         Results are ordered by stable identifier for
         reproducibility.
