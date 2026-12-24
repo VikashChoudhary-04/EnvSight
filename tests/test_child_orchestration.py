@@ -27,6 +27,16 @@ EXECUTABLE = "/usr/bin/true"
 PREREQUISITE = "verified-fact-1"
 
 
+@pytest.fixture(autouse=True)
+def trusted_test_process_identity(monkeypatch):
+    """Only simulated launch tests may treat fixture identity as current.
+
+    Production code still invokes the actual current_process_matches function;
+    each negative identity test below overrides this mock explicitly.
+    """
+    monkeypatch.setattr(workflow, "current_process_matches", lambda context: True)
+
+
 @pytest.fixture
 def source_context(unprivileged_context):
     return unprivileged_context
@@ -206,4 +216,79 @@ def test_no_transition_claim_even_with_verified_child(engine, action, source_con
     ))
     result = invoke(engine, action, source_context, config)
     assert result.state == workflow.ChildWorkflowState.VERIFIED_CHILD
+    assert result.privilege_transition_demonstrated is False
+
+
+@pytest.mark.parametrize("executable,arguments", [
+    ("/usr/bin/id", ()),
+    (EXECUTABLE, ("--unexpected",)),
+    ("/usr/bin/id", ("--unexpected",)),
+])
+def test_helper_mismatch_blocks_before_launch(
+    engine, action, source_context, executable, arguments, monkeypatch
+):
+    monkeypatch.setattr(workflow, "launch_child", lambda _: pytest.fail("unexpected launch"))
+    config = ChildLaunchConfig(executable=executable, arguments=arguments)
+    result = invoke(engine, action, source_context, config)
+    assert result.state == workflow.ChildWorkflowState.BLOCKED
+    assert "does not match" in result.reason
+    assert result.evidence_store is None
+    assert result.evidence_result is None
+    assert result.privilege_transition_demonstrated is False
+
+
+def test_source_identity_mismatch_blocks_before_launch(
+    engine, action, source_context, config, monkeypatch
+):
+    monkeypatch.setattr(workflow, "current_process_matches", lambda _: False)
+    monkeypatch.setattr(workflow, "launch_child", lambda _: pytest.fail("unexpected launch"))
+    result = invoke(engine, action, source_context, config)
+    assert result.state == workflow.ChildWorkflowState.BLOCKED
+    assert "does not match" in result.reason
+
+
+def test_source_identity_exception_fails_closed(
+    engine, action, source_context, config, monkeypatch
+):
+    def unavailable(_):
+        raise OSError("kernel identity unavailable")
+    monkeypatch.setattr(workflow, "current_process_matches", unavailable)
+    monkeypatch.setattr(workflow, "launch_child", lambda _: pytest.fail("unexpected launch"))
+    result = invoke(engine, action, source_context, config)
+    assert result.state == workflow.ChildWorkflowState.BLOCKED
+    assert result.evidence_store is None
+
+
+def test_source_identity_changes_immediately_before_launch(
+    engine, action, source_context, config, monkeypatch
+):
+    checks = iter((True, False))
+    monkeypatch.setattr(workflow, "current_process_matches", lambda _: next(checks))
+    monkeypatch.setattr(workflow, "launch_child", lambda _: pytest.fail("unexpected launch"))
+    result = invoke(engine, action, source_context, config)
+    assert result.state == workflow.ChildWorkflowState.BLOCKED
+    assert "changed before child launch" in result.reason
+    assert result.evidence_store is None
+
+
+def test_source_identity_checked_twice_on_success(
+    engine, action, source_context, config, launched, monkeypatch
+):
+    checks = []
+    def matches(context):
+        checks.append(context.identifier)
+        return True
+    monkeypatch.setattr(workflow, "current_process_matches", matches)
+    monkeypatch.setattr(
+        workflow,
+        "ingest_child_process_status",
+        lambda **_: SimpleNamespace(
+            privileged_child_verified=False,
+            privilege_transition_demonstrated=False,
+        ),
+    )
+    result = invoke(engine, action, source_context, config)
+    assert result.state == workflow.ChildWorkflowState.VERIFIED_CHILD
+    assert checks == [source_context.identifier, source_context.identifier]
+    assert launched == ["launch", "enter", "exit"]
     assert result.privilege_transition_demonstrated is False
