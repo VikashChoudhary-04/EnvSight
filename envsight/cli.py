@@ -7,6 +7,9 @@ HTML/JSON reports.
 Standalone and extended operations do not implicitly authorize privilege
 transitions. Discovery outputs are parsed only by trusted, allowlisted
 inspection result consumers; command output is never executed as code.
+
+The privileged child workflow is not configured by the public CLI. Its status
+is reported explicitly; no launch or transition is inferred from a profile.
 """
 
 from __future__ import annotations
@@ -214,6 +217,21 @@ def _snapshot_records(
     return restored
 
 
+def _child_workflow_metadata(*, profile: OperationalProfile, operation: str) -> dict[str, Any]:
+    """Describe the actual default child-workflow configuration, not an attempt.
+
+    The public CLI has no trusted authorization provider or registered
+    transition helper. This function deliberately does not launch a child.
+    """
+    applicable = profile == OperationalProfile.EXTENDED and operation == "assess-privesc"
+    return {
+        "status": "not_configured" if applicable else "not_applicable",
+        "attempted": False,
+        "privileged_child_verified": False,
+        "privilege_transition_demonstrated": False,
+    }
+
+
 def _build_dataset(
     *,
     run_id: str,
@@ -265,6 +283,7 @@ def _build_dataset(
             "privilege_context_euid": privilege_context.euid,
             "privileged_transition_demonstrated": False,
             "privileged_child_session_available": False,
+            "child_workflow": _child_workflow_metadata(profile=profile, operation=operation),
             "analysis_limitations": sorted(set(limitations)),
         }
     )
