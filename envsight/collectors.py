@@ -320,6 +320,9 @@ class CollectionContext:
         The function checks approved roots, rejects sensitive
         filenames by default, and enforces shared byte budgets.
 
+        Invalid explicit read limits are rejected with a
+        structured blocked result, without opening the file.
+
         Files are opened using O_NOFOLLOW where available.
         On Linux, this prevents following a symlink in the final
         path component.
@@ -381,7 +384,16 @@ class CollectionContext:
             or isinstance(max_bytes, bool)
             or max_bytes <= 0
         ):
-            raise ValueError("max_bytes must be a positive integer.")
+            return self._record_file_failure(
+                path=path,
+                category=category,
+                failure=FailureCategory.POLICY_RESTRICTED,
+                reason=(
+                    "The explicit file read limit must be "
+                    "a positive integer."
+                ),
+                blocked=True,
+            )
         else:
             requested_limit = min(max_bytes, limits.max_file_bytes)
 
