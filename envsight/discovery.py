@@ -219,11 +219,10 @@ class DiscoveryRegistry:
         self._rules[rule.identifier] = rule
 
     def rules(self) -> tuple[DiscoveryRule, ...]:
-        """Return enabled discovery rules in stable order."""
+        """Return all registered rules, including disabled rules."""
         return tuple(
             self._rules[identifier]
             for identifier in sorted(self._rules)
-            if self._rules[identifier].enabled
         )
 
 
@@ -347,6 +346,51 @@ class DiscoveryEngine:
         return tuple(
             sorted(results, key=lambda fact: fact.identifier)
         )
+
+    @staticmethod
+    def _verified_fact_ids(
+        evidence_store: EvidenceStore,
+        facts: tuple[Fact, ...],
+    ) -> frozenset[str]:
+        """
+        Identify facts supported by independently verified evidence.
+
+        Normalizing a VERIFIED observation currently creates an
+        observed Fact whose own validation defaults to UNVERIFIED.
+        Preserve that provenance rather than incorrectly treating
+        every observed fact as verified or ignoring verified sources.
+
+        A fact qualifies if it is explicitly VERIFIED, or if an
+        observed fact has active evidence backed by at least one
+        active VERIFIED observation. Derived facts are not promoted
+        solely because their premises were verified.
+        """
+        verified_ids = {
+            fact.identifier
+            for fact in facts
+            if fact.validation == ValidationState.VERIFIED
+        }
+
+        for fact in facts:
+            if fact.status != FactStatus.OBSERVED:
+                continue
+
+            for evidence_id in fact.evidence_ids:
+                if not evidence_store.is_evidence_active(evidence_id):
+                    continue
+
+                observations = evidence_store.supporting_observations(
+                    evidence_id,
+                    active_only=True,
+                )
+                if any(
+                    observation.validation == ValidationState.VERIFIED
+                    for observation in observations
+                ):
+                    verified_ids.add(fact.identifier)
+                    break
+
+        return frozenset(verified_ids)
 
     @staticmethod
     def _index_facts(
@@ -474,6 +518,9 @@ class DiscoveryEngine:
         rather than silently replacing an approved action.
         """
         for rule in self.registry.rules():
+            if not rule.enabled:
+                continue
+
             if not all(
                 fact_index.get(predicate)
                 for predicate in rule.required_predicates
@@ -617,10 +664,9 @@ class DiscoveryEngine:
                 facts = self._active_facts(self.evidence_store)
                 fact_index = self._index_facts(facts)
 
-                verified_fact_ids = frozenset(
-                    fact.identifier
-                    for fact in facts
-                    if fact.validation == ValidationState.VERIFIED
+                verified_fact_ids = self._verified_fact_ids(
+                    self.evidence_store,
+                    facts,
                 )
 
                 self._collect_proposals(
@@ -780,11 +826,11 @@ def _propose_kernel_inspection(
         InspectionAction(
             identifier=stable_identifier(
                 "inspection_action",
-                "kernel_version",
+                "kernel",
                 "/usr/bin/uname",
                 ["-r"],
             ),
-            name="kernel_version",
+            name="kernel",
             executable="/usr/bin/uname",
             arguments=("-r",),
             purpose=(
@@ -818,11 +864,11 @@ def _propose_identity_inspection(
         InspectionAction(
             identifier=stable_identifier(
                 "inspection_action",
-                "current_identity",
+                "identity",
                 "/usr/bin/id",
                 ["-a"],
             ),
-            name="current_identity",
+            name="identity",
             executable="/usr/bin/id",
             arguments=("-a",),
             purpose=(
