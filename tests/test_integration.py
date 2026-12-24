@@ -1,4 +1,3 @@
-
 """
 EnvSight — End-to-End Integration Tests.
 
@@ -1216,3 +1215,111 @@ def test_inspection_evidence_is_preserved_in_json_report(
         for record in observations
     )
 
+# ---------------------------------------------------------------------
+# Child workflow default-deny integration (no subprocesses)
+# ---------------------------------------------------------------------
+
+
+def test_child_workflow_blocks_unregistered_transition_without_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verified prerequisites cannot authorize an unregistered executable."""
+    from envsight import child_orchestration
+    from envsight.child_launcher import ChildLaunchConfig
+    from envsight.child_orchestration import (
+        ChildWorkflowState,
+        collect_authorized_child_evidence,
+    )
+    from envsight.models import PrivilegeContext
+
+    config = ChildLaunchConfig(
+        executable="/usr/bin/python3",
+        arguments=("-m", "envsight.child_helper"),
+    )
+    source = PrivilegeContext(
+        identifier="synthetic-parent",
+        uid=1000,
+        euid=1000,
+        gid=1000,
+        egid=1000,
+        verified=True,
+        verification_method="kernel_process_identity",
+    )
+    action = InspectionAction(
+        identifier="synthetic-transition",
+        name="unregistered_child_transition",
+        executable=config.executable,
+        arguments=config.arguments,
+        prerequisite_fact_ids=("verified-synthetic-prerequisite",),
+        required_privilege_context_id=source.identifier,
+        approved=True,
+    )
+    monkeypatch.setattr(
+        child_orchestration, "current_process_matches", lambda context: True
+    )
+
+    def forbidden_launch(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("A default-denied child workflow attempted to launch a process")
+
+    monkeypatch.setattr(child_orchestration, "launch_child", forbidden_launch)
+    result = collect_authorized_child_evidence(
+        policy_engine=PolicyEngine(
+            build_default_policy(
+                profile=OperationalProfile.EXTENDED,
+                operation="assess-privesc",
+            )
+        ),
+        transition_action=action,
+        source_context=source,
+        verified_prerequisite_ids=frozenset({"verified-synthetic-prerequisite"}),
+        helper_config=config,
+    )
+    assert result.state == ChildWorkflowState.BLOCKED
+    assert result.evidence_store is None
+    assert result.evidence_result is None
+    assert result.privilege_transition_demonstrated is False
+
+
+def test_child_workflow_rejects_unverified_parent_before_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unverified source identity must block before policy or launch."""
+    from envsight import child_orchestration
+    from envsight.child_launcher import ChildLaunchConfig
+    from envsight.child_orchestration import (
+        ChildWorkflowState,
+        collect_authorized_child_evidence,
+    )
+    from envsight.models import PrivilegeContext
+
+    source = PrivilegeContext(
+        identifier="unverified-parent",
+        uid=1000,
+        euid=1000,
+        gid=1000,
+        egid=1000,
+        verified=False,
+    )
+    config = ChildLaunchConfig(executable="/usr/bin/python3")
+    action = InspectionAction(
+        identifier="synthetic-transition",
+        name="unregistered_child_transition",
+        executable=config.executable,
+        prerequisite_fact_ids=("synthetic-prerequisite",),
+        approved=True,
+    )
+
+    def forbidden_launch(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("An unverified parent caused a child launch")
+
+    monkeypatch.setattr(child_orchestration, "launch_child", forbidden_launch)
+    result = collect_authorized_child_evidence(
+        policy_engine=PolicyEngine(build_default_policy()),
+        transition_action=action,
+        source_context=source,
+        verified_prerequisite_ids=frozenset({"synthetic-prerequisite"}),
+        helper_config=config,
+    )
+    assert result.state == ChildWorkflowState.BLOCKED
+    assert result.evidence_store is None
+    assert result.privilege_transition_demonstrated is False
