@@ -994,3 +994,109 @@ def test_read_root_policy_does_not_authorize_execution(
     )
 
     assert engine.evaluate(action).allowed is False
+# ---------------------------------------------------------------------
+# Privilege coordinator and policy integration regressions
+# ---------------------------------------------------------------------
+
+
+def _transition_test_setup(monkeypatch: pytest.MonkeyPatch):
+    """Build an authorized transition with a simulated execution backend."""
+    from envsight.privileges import PrivilegeCoordinator
+    from envsight.models import ExecutionRecord
+    from envsight import privileges
+
+    action = make_action(
+        name="synthetic-transition",
+        executable="/usr/bin/synthetic-transition",
+        arguments=(),
+        prerequisite_fact_ids=("verified-prerequisite",),
+    )
+    policy = build_default_policy(
+        profile=OperationalProfile.EXTENDED,
+        operation="assess-privesc",
+        authorization=Authorization(
+            privilege_transitions_allowed=True,
+            authorized_transition_names=frozenset({"synthetic-transition"}),
+            authorization_source="pytest",
+            authorization_reference="synthetic-authorization",
+        ),
+    )
+    registered = RegisteredAction(
+        name="synthetic-transition",
+        executable="/usr/bin/synthetic-transition",
+        action_class=ActionClass.PRIVILEGE_TRANSITION,
+        allowed_argument_sets=((),),
+        allowed_profiles=(OperationalProfile.EXTENDED,),
+    )
+    engine = PolicyEngine(policy, actions=(registered,))
+    context = PrivilegeContext(
+        identifier="synthetic-source-context",
+        uid=1000, euid=1000, gid=1000, egid=1000,
+        verification_method="kernel_process_identity", verified=True,
+    )
+    monkeypatch.setattr(privileges, "current_process_matches", lambda _: True)
+
+    class SimulatedExecutor:
+        def __init__(self):
+            self.actions = []
+
+        def execute(self, requested, **kwargs):
+            self.actions.append(requested)
+            return ExecutionRecord(
+                identifier="synthetic-execution",
+                action_id=requested.identifier,
+                status=ActionStatus.FAILED,
+                privilege_context_id=context.identifier,
+                reason="Synthetic execution failure; no command was run.",
+            )
+
+    executor = SimulatedExecutor()
+    coordinator = PrivilegeCoordinator(
+        policy_engine=engine,
+        executor=executor,
+        source_context=context,
+    )
+    return coordinator, executor, action
+
+
+def test_coordinator_accepts_registered_transition_without_attribute_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Registered transition lookup must not confuse names with records."""
+    from envsight.privileges import TransitionState
+
+    coordinator, executor, action = _transition_test_setup(monkeypatch)
+    result = coordinator.attempt(
+        action,
+        verified_prerequisite_ids=frozenset({"verified-prerequisite"}),
+    )
+    assert result.state == TransitionState.FAILED
+    assert executor.actions == [action]
+    assert coordinator.statistics().attempted == 1
+
+
+def test_coordinator_does_not_attempt_unverified_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transition registration cannot replace verified prerequisites."""
+    from envsight.privileges import TransitionState
+
+    coordinator, executor, action = _transition_test_setup(monkeypatch)
+    result = coordinator.attempt(action)
+    assert result.state == TransitionState.BLOCKED
+    assert executor.actions == []
+
+
+def test_coordinator_does_not_retry_failed_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed transition is recorded once and never automatically retried."""
+    from envsight.privileges import TransitionState
+
+    coordinator, executor, action = _transition_test_setup(monkeypatch)
+    prerequisites = frozenset({"verified-prerequisite"})
+    first = coordinator.attempt(action, verified_prerequisite_ids=prerequisites)
+    second = coordinator.attempt(action, verified_prerequisite_ids=prerequisites)
+    assert first.state == TransitionState.FAILED
+    assert second == first
+    assert len(executor.actions) == 1
