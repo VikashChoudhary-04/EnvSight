@@ -1,0 +1,181 @@
+
+# EnvSight — Continuous Integration
+#
+# Runs syntax checks, installation checks, automated tests,
+# and a small synthetic performance benchmark.
+#
+# This workflow does not run privilege-escalation attempts,
+# live host scanning, or privileged collection.
+#
+# All automated security tests must use isolated fixtures
+# and simulated executors.
+#
+# CI passing does not establish real-world privilege
+# transition capability or complete release readiness.
+
+name: EnvSight CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: envsight-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  syntax:
+    name: Syntax and package validation
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - "3.11"
+          - "3.12"
+          - "3.13"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Display Python version
+        run: python --version
+
+      - name: Compile Python source files
+        run: |
+          python -m compileall -q envsight tests benchmarks
+
+      - name: Install project
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Verify package import
+        run: |
+          python -c "import envsight; print('EnvSight import successful')"
+
+      - name: Verify CLI help
+        run: |
+          python -m envsight --help
+
+      - name: Verify CLI version
+        run: |
+          python -m envsight --version
+
+  tests:
+    name: Automated tests — Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - "3.11"
+          - "3.12"
+          - "3.13"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install project and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install pytest
+
+      - name: Run complete pytest suite
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONHASHSEED: "0"
+        run: |
+          python -m pytest tests -v --tb=short
+
+  benchmark:
+    name: Synthetic benchmark smoke test
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    needs:
+      - syntax
+      - tests
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install project
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Run small synthetic benchmark
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONHASHSEED: "0"
+        run: |
+          python benchmarks/benchmark.py --records 25 --rounds 1
+
+  ci-summary:
+    name: CI completion summary
+    runs-on: ubuntu-latest
+
+    if: always()
+
+    needs:
+      - syntax
+      - tests
+      - benchmark
+
+    steps:
+      - name: Display job outcomes
+        env:
+          SYNTAX_RESULT: ${{ needs.syntax.result }}
+          TEST_RESULT: ${{ needs.tests.result }}
+          BENCHMARK_RESULT: ${{ needs.benchmark.result }}
+        run: |
+          echo "EnvSight CI Summary"
+          echo "==================="
+          echo "Syntax:    ${SYNTAX_RESULT}"
+          echo "Tests:     ${TEST_RESULT}"
+          echo "Benchmark: ${BENCHMARK_RESULT}"
+
+          if [ "${SYNTAX_RESULT}" != "success" ]; then
+            exit 1
+          fi
+
+          if [ "${TEST_RESULT}" != "success" ]; then
+            exit 1
+          fi
+
+          if [ "${BENCHMARK_RESULT}" != "success" ]; then
+            exit 1
+          fi
+
+          echo "All configured CI checks passed."
