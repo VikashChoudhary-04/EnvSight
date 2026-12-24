@@ -1,12 +1,8 @@
 """Policy-gated, isolated child evidence collection for EnvSight.
 
-This module is deliberately not a privilege-escalation mechanism. It requires
-an explicit policy authorization and a registered transition action before
-launching a fixed, reviewed helper. It never executes the transition action's
-executable itself, and it never reports a demonstrated privilege transition.
-
-Collected evidence stays in a separate EvidenceStore. The caller must review
-and validate it before any future merge into the main analysis dataset.
+This module does not elevate privileges or demonstrate a privilege transition.
+It binds the approved action to the exact fixed child launch configuration,
+verifies the calling process identity, and keeps child evidence isolated.
 """
 
 from __future__ import annotations
@@ -19,6 +15,7 @@ from .child_launcher import ChildLaunchConfig, ChildLaunchError, launch_child
 from .evidence import EvidenceStore
 from .models import InspectionAction, PrivilegeContext
 from .policy import PolicyEngine
+from .privileges import current_process_matches
 
 
 class ChildWorkflowState(str, Enum):
@@ -44,15 +41,15 @@ def collect_authorized_child_evidence(
     verified_prerequisite_ids: frozenset[str],
     helper_config: ChildLaunchConfig,
 ) -> ChildWorkflowResult:
-    """Attempt one policy-gated child collection, without modifying main evidence.
+    """Perform one policy-gated, isolated child collection.
 
-    The fixed helper configuration must be supplied by trusted application code,
-    never copied from the action, discovery results, or CLI text. Authorization
-    must already be represented in the policy engine's Authorization object.
+    Authorization must be provided by trusted application code through the
+    policy engine. The registered action must describe the exact executable
+    and fixed arguments that the launcher will run. Neither an authorized
+    launch nor a verified root child establishes a demonstrated transition.
 
-    This function does not execute the registered transition action or attest
-    that the helper gained privileges. A verified root child alone is not proof
-    of a transition. No result is merged into the caller's evidence store.
+    On collection failure the isolated EvidenceStore is discarded. This
+    function never merges evidence into the caller's main store.
     """
     if not isinstance(policy_engine, PolicyEngine):
         raise TypeError("A policy engine is required.")
@@ -69,12 +66,32 @@ def collect_authorized_child_evidence(
 
     if not source_context.verified:
         return ChildWorkflowResult(ChildWorkflowState.BLOCKED, "Source identity is unverified.")
+    try:
+        source_matches = current_process_matches(source_context)
+    except (OSError, ValueError, TypeError):
+        source_matches = False
+    if not source_matches:
+        return ChildWorkflowResult(
+            ChildWorkflowState.BLOCKED,
+            "Source identity does not match the current operating-system process.",
+        )
     if not transition_action.prerequisite_fact_ids:
         return ChildWorkflowResult(ChildWorkflowState.BLOCKED, "Transition prerequisites are absent.")
     if not set(transition_action.prerequisite_fact_ids).issubset(verified_prerequisite_ids):
         return ChildWorkflowResult(ChildWorkflowState.BLOCKED, "Transition prerequisites are unverified.")
     if transition_action.name not in policy_engine.registered_actions():
         return ChildWorkflowResult(ChildWorkflowState.BLOCKED, "Transition action is not registered.")
+
+    # The launcher executes the helper, not the action through SecureExecutor.
+    # Require a one-to-one binding to the action evaluated by policy.
+    if (
+        transition_action.executable != helper_config.executable
+        or tuple(transition_action.arguments) != helper_config.arguments
+    ):
+        return ChildWorkflowResult(
+            ChildWorkflowState.BLOCKED,
+            "Approved transition action does not match the reviewed child launcher configuration.",
+        )
 
     decision = policy_engine.evaluate(
         transition_action,
@@ -83,6 +100,17 @@ def collect_authorized_child_evidence(
     )
     if not decision.allowed:
         return ChildWorkflowResult(ChildWorkflowState.BLOCKED, decision.reason)
+
+    # Recheck immediately before launching to narrow the identity-change window.
+    try:
+        source_matches = current_process_matches(source_context)
+    except (OSError, ValueError, TypeError):
+        source_matches = False
+    if not source_matches:
+        return ChildWorkflowResult(
+            ChildWorkflowState.BLOCKED,
+            "Source identity changed before child launch.",
+        )
 
     isolated_store = EvidenceStore()
     try:
@@ -93,7 +121,6 @@ def collect_authorized_child_evidence(
                 parent_context_id=source_context.identifier,
             )
     except (ChildLaunchError, ChildEvidenceError, OSError, ValueError) as exc:
-        # Never return the isolated store on error: ingestion is not transactional.
         return ChildWorkflowResult(
             ChildWorkflowState.FAILED,
             f"Authenticated child collection failed ({type(exc).__name__}).",
