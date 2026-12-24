@@ -351,7 +351,13 @@ def run_reasoning(
     store: EvidenceStore,
     record_count: int,
 ) -> None:
-    """Run reasoning and verify both recursive inference levels."""
+    """
+    Run reasoning and verify both recursive inference levels.
+
+    EvidenceStore.snapshot() returns JSON-compatible dictionaries,
+    not Fact instances. Snapshot fields must therefore be read
+    using dictionary keys rather than object attributes.
+    """
     engine = ReasoningEngine(
         evidence_store=store,
         registry=build_reasoning_registry(),
@@ -364,15 +370,15 @@ def run_reasoning(
     first_level = sum(
         1
         for fact in snapshot["facts"]
-        if fact.active
-        and fact.predicate == "synthetic_review_required"
+        if fact.get("active") is True
+        and fact.get("predicate") == "synthetic_review_required"
     )
 
     second_level = sum(
         1
         for fact in snapshot["facts"]
-        if fact.active
-        and fact.predicate == "synthetic_assessment_ready"
+        if fact.get("active") is True
+        and fact.get("predicate") == "synthetic_assessment_ready"
     )
 
     if first_level != record_count:
