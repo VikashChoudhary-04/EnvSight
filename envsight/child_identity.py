@@ -12,7 +12,7 @@ import os
 import re
 from dataclasses import dataclass
 
-from .privileged_session import PrivilegedSession, SessionIdentityError
+from .privileged_session import PrivilegedSession, SessionError
 
 _MAX_STATUS_BYTES = 65536
 _MAX_STAT_BYTES = 8192
@@ -138,7 +138,7 @@ def verify_child_identity(session: PrivilegedSession, *, expected_pid: int) -> V
             gid=gid, egid=egid, sgid=sgid, fsgid=fsgid,
             start_time_ticks=first_start,
         )
-    except (OSError, SessionIdentityError) as exc:
+    except (OSError, SessionError) as exc:
         raise ChildIdentityError("Could not independently verify child identity.") from exc
 
 
@@ -148,5 +148,5 @@ def identity_still_matches(session: PrivilegedSession, identity: VerifiedChildId
         return False
     try:
         return verify_child_identity(session, expected_pid=identity.pid) == identity
-    except (ChildIdentityError, SessionIdentityError, OSError, ValueError):
+    except (ChildIdentityError, SessionError, OSError, ValueError):
         return False
