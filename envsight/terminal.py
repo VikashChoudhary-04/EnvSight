@@ -1,5 +1,4 @@
-"""
-EnvSight — Lightweight Terminal Interface.
+"""EnvSight — Lightweight Terminal Interface.
 
 Provides a clean, optional presentation layer for EnvSight.
 
@@ -9,13 +8,13 @@ Default mode:
     - Single-line progress updates on interactive terminals.
     - Stage and status messages.
     - Collection and reasoning statistics.
-    - Final report locations.
+    - Final report locations and browser-opening instructions.
     - Clear warnings and failures.
 
 Quiet mode:
     - No banner, stage updates, or progress bar.
     - One concise completion summary with finding and limitation counts.
-    - Report paths and important warnings/errors remain visible.
+    - Report paths, browser instructions, and important warnings/errors remain visible.
 
 Quiet mode does not disable evidence collection, reasoning,
 security assessment, or report generation. The CLI remains
@@ -33,6 +32,7 @@ Security and reliability:
 8. Never print credentials or raw execution output.
 9. Keep the presentation layer separate from analysis logic.
 10. Allow operation without a connected terminal.
+11. Never automatically open report files or execute shell commands.
 
 This module uses only Python's standard library.
 """
@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import sys
 import threading
@@ -182,12 +183,9 @@ def _clean_text(
         if codepoint < 32 or codepoint == 127:
             continue
 
-        # Exclude C1 control characters, including CSI.
         if 0x80 <= codepoint <= 0x9F:
             continue
 
-        # Exclude Unicode formatting controls that can
-        # visually reorder or obscure displayed text.
         if (
             0x202A <= codepoint <= 0x202E
             or 0x2066 <= codepoint <= 0x2069
@@ -294,7 +292,6 @@ def _format_progress(
 
     line = " ".join(parts)
 
-    # A single-line progress update must fit the terminal.
     if len(line) >= width:
         line = line[: max(0, width - 2)] + "…"
 
@@ -371,8 +368,6 @@ class TerminalUI:
             else detected_color
         )
 
-        # Never use terminal escape sequences when stdout
-        # is redirected, even if color was requested.
         if not detected_interactive:
             self._color = False
 
@@ -689,6 +684,34 @@ class TerminalUI:
                         limit=self.config.max_message_length,
                     )
                 )
+
+            # Show the browser command in both normal and quiet modes.
+            # Quote the path as one shell argument, but never execute it.
+            # Do not display a truncated command that could open a
+            # different file. Unsafe or overlong paths retain the
+            # original report-path display above, without a command.
+            if result.html_report is not None:
+                raw_path = str(result.html_report)
+                safe_path = _clean_text(
+                    raw_path,
+                    limit=self.config.max_message_length,
+                )
+                if (
+                    safe_path == raw_path
+                    and raw_path
+                    and not any(ord(char) < 32 or ord(char) == 127 for char in raw_path)
+                    and not any(0x80 <= ord(char) <= 0x9F for char in raw_path)
+                    and not any(0x202A <= ord(char) <= 0x202E or 0x2066 <= ord(char) <= 0x2069 for char in raw_path)
+                    and "\x1b" not in raw_path
+                ):
+                    command = "xdg-open " + shlex.quote(raw_path)
+                    if len(command) <= self.config.max_message_length:
+                        self._write_line(
+                            "[INFO] To view the human-readable report, "
+                            "open it in your browser:"
+                        )
+                        self._write_line("       " + command)
+
             if result.limitations:
                 self.warning(
                     "Some environmental evidence was unavailable "
