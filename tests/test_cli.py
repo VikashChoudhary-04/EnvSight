@@ -148,13 +148,17 @@ def test_unexpected_analysis_exception_is_handled(monkeypatch, capsys):
     assert "synthetic-secret-should-not-appear" not in captured.out + captured.err
 
 
-def test_quiet_mode_suppresses_unexpected_error_ui(monkeypatch, capsys):
+def test_quiet_mode_reports_unexpected_error_without_sensitive_details(monkeypatch, capsys):
     def fail_analysis(**kwargs):
-        raise RuntimeError("synthetic failure")
+        raise RuntimeError("password=synthetic-secret-should-not-appear")
     monkeypatch.setattr(cli, "_run_analysis", fail_analysis)
     assert cli.main(["--quiet"]) == 1
     captured = capsys.readouterr()
-    assert captured.out == "" and captured.err == ""
+    assert captured.out == ""
+    assert "[ERROR]" in captured.err
+    assert "unexpected error" in captured.err.lower()
+    assert "synthetic-secret-should-not-appear" not in captured.out + captured.err
+    assert "EnvSight — Recursive Environment Intelligence Engine" not in captured.err
 
 
 def test_keyboard_interrupt_is_not_swallowed(monkeypatch):
