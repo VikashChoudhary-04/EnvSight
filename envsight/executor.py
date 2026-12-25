@@ -3,6 +3,7 @@
 Registered inspection actions are executed without a shell. Their output is
 untrusted, resource-bounded, and never interpreted as executable instructions.
 Process groups are best-effort cleanup, not a security sandbox.
+Executable pathname validation is conservative but not race-free.
 """
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import errno
 import os
 import re
 import selectors
+import stat
 import signal
 import subprocess
 import threading
@@ -111,6 +113,36 @@ def _matches_current_process(context: PrivilegeContext) -> bool:
         return False
 
 
+def _trusted_executable_path(path: str) -> bool:
+    """Conservatively validate a registered system executable's path.
+
+    Every component must be root-owned and non-writable by group/others;
+    symlinks are rejected. This is a pathname preflight, NOT atomic binding
+    between validation and exec. A hostile actor with root write access or
+    a concurrent privileged filesystem change can still replace the path.
+    """
+    if not isinstance(path, str) or not path.startswith("/"):
+        return False
+    components = path.split("/")[1:]
+    if not components or any(not component or component in (".", "..") for component in components):
+        return False
+    current = "/"
+    try:
+        for index, component in enumerate(components):
+            current = os.path.join(current, component)
+            metadata = os.lstat(current)
+            if metadata.st_uid != 0 or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return False
+            if index < len(components) - 1:
+                if not stat.S_ISDIR(metadata.st_mode):
+                    return False
+            elif not (stat.S_ISREG(metadata.st_mode) and metadata.st_mode & 0o111):
+                return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 class SecureExecutor:
     """Execute trusted, policy-approved inspection actions with run budgets."""
 
@@ -178,6 +210,17 @@ class SecureExecutor:
                 started_at=started_at, finished_at=_timestamp(),
                 failure_category=FailureCategory.POLICY_RESTRICTED,
                 reason="The executing process identity changed before launch.",
+            )
+        if not _trusted_executable_path(action.executable):
+            return ExecutionRecord(
+                identifier=execution_id, action_id=action.identifier,
+                status=ActionStatus.BLOCKED, privilege_context_id=context_id,
+                started_at=started_at, finished_at=_timestamp(),
+                failure_category=FailureCategory.POLICY_RESTRICTED,
+                reason=(
+                    "The registered executable path is missing, redirected, "
+                    "or does not meet trusted system-file requirements."
+                ),
             )
         try:
             process = subprocess.Popen(
