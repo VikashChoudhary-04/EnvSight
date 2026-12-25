@@ -1,4 +1,3 @@
-
 """
 EnvSight — Lightweight Terminal Interface.
 
@@ -14,11 +13,9 @@ Default mode:
     - Clear warnings and failures.
 
 Quiet mode:
-    - No banner.
-    - No progress bar.
-    - No status messages.
-    - No completion summary.
-    - No terminal UI output from this module.
+    - No banner, stage updates, or progress bar.
+    - One concise completion summary with finding and limitation counts.
+    - Report paths and important warnings/errors remain visible.
 
 Quiet mode does not disable evidence collection, reasoning,
 security assessment, or report generation. The CLI remains
@@ -314,7 +311,7 @@ class TerminalUI:
     one line. When stdout is redirected, progress updates
     are suppressed to avoid noisy logs.
 
-    Quiet mode suppresses all output from this class.
+    Quiet mode suppresses decorative output, not essential results.
     """
 
     _COLORS = {
@@ -384,7 +381,7 @@ class TerminalUI:
 
     @property
     def quiet(self) -> bool:
-        """Return whether terminal presentation is disabled."""
+        """Return whether minimal presentation is selected."""
         return self.config.quiet
 
     @property
@@ -422,9 +419,6 @@ class TerminalUI:
         Output errors must not crash the evidence collection
         engine merely because a terminal was disconnected.
         """
-        if self.quiet:
-            return
-
         target = (
             self.error_stream
             if error
@@ -468,33 +462,25 @@ class TerminalUI:
         if self.quiet:
             return
 
+        width = min(_terminal_width(self.stream), 72)
+        inner = width - 4
+        border = "+" + "-" * (width - 2) + "+"
+        self._write_line(border)
+        for line in (
+            "EnvSight v0.1.0",
+            "Recursive Environment Intelligence Engine",
+            "Read-only Linux security inspection",
+        ):
+            clean = _clean_text(line, limit=inner)
+            self._write_line("| " + clean.ljust(inner) + " |")
+        self._write_line(border)
         self._write_line(
-            "EnvSight — Recursive Environment Intelligence Engine"
+            "[*] Profile   : " + _clean_text(profile, limit=48)
         )
         self._write_line(
-            "Assemble scattered pieces to reveal the bigger picture."
+            "[*] Operation : " + _clean_text(operation, limit=48)
         )
-        self._write_line(
-            "-" * min(_terminal_width(self.stream), 62)
-        )
-
-        self._write_line(
-            "Profile: "
-            + _clean_text(
-                profile,
-                limit=self.config.max_message_length,
-            )
-        )
-
-        self._write_line(
-            "Operation: "
-            + _clean_text(
-                operation,
-                limit=self.config.max_message_length,
-            )
-        )
-
-        self._write_line("")
+        self._write_line("-" * min(width, 72))
 
     def message(
         self,
@@ -502,7 +488,10 @@ class TerminalUI:
         text: str,
     ) -> None:
         """Display one sanitized status message."""
-        if self.quiet:
+        if self.quiet and level not in (
+            TerminalLevel.WARNING,
+            TerminalLevel.ERROR,
+        ):
             return
 
         if not isinstance(level, TerminalLevel):
@@ -645,92 +634,71 @@ class TerminalUI:
         self,
         result: TerminalSummary,
     ) -> None:
-        """
-        Display the final run summary and report locations.
-
-        A completed analysis may still have coverage
-        limitations or inconclusive security findings.
-        """
-        if self.quiet:
-            return
-
+        """Show full results normally and essential results in quiet mode."""
         if not isinstance(result, TerminalSummary):
-            raise TypeError(
-                "Summary requires a TerminalSummary."
-            )
+            raise TypeError("Summary requires a TerminalSummary.")
 
         with self._lock:
             self._clear_progress()
 
-            self._write_line("")
-            self._write_line(
-                "-" * min(
-                    _terminal_width(self.stream),
-                    62,
+            if self.quiet:
+                state = (
+                    "[OK] EnvSight analysis completed"
+                    if result.completed
+                    else "[WARN] EnvSight analysis incomplete"
                 )
-            )
-
-            if result.completed:
-                self.success("Analysis completed")
+                self._write_line(state)
+                self._write_line(
+                    "Profile: " + _clean_text(result.profile, limit=48)
+                    + " | Operation: "
+                    + _clean_text(result.operation, limit=48)
+                )
+                self._write_line(
+                    f"Findings: {result.findings} | "
+                    f"Limitations: {result.limitations}"
+                )
             else:
-                self.warning(
-                    "Analysis finished with incomplete processing"
+                self._write_line("")
+                self._write_line(
+                    "-" * min(_terminal_width(self.stream), 62)
                 )
+                if result.completed:
+                    self.success("Analysis completed")
+                else:
+                    self.warning("Analysis finished with incomplete processing")
 
-            self._write_line(
-                "Profile: "
-                + _clean_text(result.profile)
-            )
-
-            self._write_line(
-                "Operation: "
-                + _clean_text(result.operation)
-            )
-
-            self._write_line(
-                f"Observations: {result.observations}"
-            )
-            self._write_line(
-                f"Facts: {result.facts}"
-            )
-            self._write_line(
-                f"Derived facts: {result.derived_facts}"
-            )
-            self._write_line(
-                f"Assessment findings: {result.findings}"
-            )
-            self._write_line(
-                f"Limitations: {result.limitations}"
-            )
+                self._write_line("Profile: " + _clean_text(result.profile))
+                self._write_line("Operation: " + _clean_text(result.operation))
+                self._write_line(f"Observations: {result.observations}")
+                self._write_line(f"Facts: {result.facts}")
+                self._write_line(f"Derived facts: {result.derived_facts}")
+                self._write_line(f"Assessment findings: {result.findings}")
+                self._write_line(f"Limitations: {result.limitations}")
 
             if result.html_report is not None:
                 self._write_line(
-                    "HTML report: "
-                    + _clean_text(
+                    "HTML report: " + _clean_text(
                         result.html_report,
                         limit=self.config.max_message_length,
                     )
                 )
-
             if result.json_report is not None:
                 self._write_line(
-                    "JSON report: "
-                    + _clean_text(
+                    "JSON report: " + _clean_text(
                         result.json_report,
                         limit=self.config.max_message_length,
                     )
                 )
-
             if result.limitations:
                 self.warning(
                     "Some environmental evidence was unavailable "
                     "or could not be validated."
                 )
-
-            self._write_line(
-                "Security findings require appropriate "
-                "independent validation."
-            )
+            if not self.quiet:
+                self._write_line(
+                    "Security findings require appropriate "
+                    "independent validation."
+                )
 
 
 def create_terminal(
