@@ -1,4 +1,3 @@
-
 """
 EnvSight — Linux Evidence Collector Tests.
 
@@ -1075,3 +1074,191 @@ def test_synthetic_directory_files_respect_read_policy(
         )
 
         assert result.success is True
+
+
+# ---------------------------------------------------------------------
+# Trusted Linux metadata aliases — regression coverage
+# ---------------------------------------------------------------------
+#
+# These tests use synthetic files only. The production reader will use
+# a fixed, internal allowlist; tests replace that allowlist with exact
+# synthetic alias/target pairs to exercise the same safety rules.
+#
+# Until the secure-reader implementation is updated, tests for permitted
+# aliases are expected to fail. Do not weaken the existing symlink tests.
+
+
+def _allow_synthetic_alias(
+    monkeypatch: pytest.MonkeyPatch,
+    alias: Path,
+) -> None:
+    """Register one exact symlink and its current literal link target."""
+    import envsight.collectors as collector_module
+
+    monkeypatch.setattr(
+        collector_module,
+        "_TRUSTED_SYMLINK_TARGETS",
+        {str(alias): os.readlink(alias)},
+    )
+
+
+def test_unapproved_parent_symlink_remains_blocked(
+    isolated_workspace: Path,
+) -> None:
+    """A generic directory symlink must never become implicitly trusted."""
+    target = create_file(
+        isolated_workspace, "real/metadata.txt", b"synthetic-metadata"
+    )
+    alias_dir = isolated_workspace / "alias"
+    alias_dir.symlink_to(target.parent, target_is_directory=True)
+
+    context = make_context(root=isolated_workspace)
+    result = context.read_file(alias_dir / target.name, category="configuration")
+
+    assert result.success is False
+    assert result.content == b""
+
+
+def test_exactly_approved_file_alias_can_be_read(
+    isolated_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicitly trusted file alias may expose bounded metadata."""
+    target = create_file(
+        isolated_workspace, "usr/lib/os-release", b"ID=synthetic\\n"
+    )
+    alias = isolated_workspace / "etc/os-release"
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    alias.symlink_to(target)
+
+    _allow_synthetic_alias(monkeypatch, alias)
+    context = make_context(root=isolated_workspace)
+    result = context.read_file(alias, category="operating_system")
+
+    assert result.success is True
+    assert result.content == b"ID=synthetic\\n"
+
+
+def test_exactly_approved_parent_alias_can_be_read(
+    isolated_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An approved directory alias may lead to an approved regular file."""
+    target = create_file(
+        isolated_workspace, "devices/virtual/net/lo/operstate", b"up\\n"
+    )
+    alias = isolated_workspace / "class/net/lo"
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    alias.symlink_to(target.parent, target_is_directory=True)
+
+    _allow_synthetic_alias(monkeypatch, alias)
+    context = make_context(root=isolated_workspace)
+    result = context.read_file(alias / "operstate", category="network")
+
+    assert result.success is True
+    assert result.content == b"up\\n"
+
+
+def test_approved_alias_does_not_authorize_different_target(
+    isolated_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing an approved link must invalidate the approval."""
+    original = create_file(
+        isolated_workspace, "approved/metadata.txt", b"approved"
+    )
+    other = create_file(
+        isolated_workspace, "other/metadata.txt", b"not-approved"
+    )
+    alias = isolated_workspace / "metadata"
+    alias.symlink_to(original)
+    _allow_synthetic_alias(monkeypatch, alias)
+
+    alias.unlink()
+    alias.symlink_to(other)
+
+    result = make_context(root=isolated_workspace).read_file(
+        alias, category="configuration"
+    )
+    assert result.success is False
+    assert result.content == b""
+
+
+def test_approved_alias_cannot_escape_read_roots(
+    isolated_workspace: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a listed alias cannot authorize an out-of-root destination."""
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"synthetic-outside-secret")
+    alias = isolated_workspace / "metadata"
+    alias.symlink_to(outside)
+    _allow_synthetic_alias(monkeypatch, alias)
+
+    result = make_context(root=isolated_workspace).read_file(
+        alias, category="configuration"
+    )
+    assert result.success is False
+    assert b"synthetic-outside-secret" not in result.content
+
+
+def test_approved_alias_cannot_bypass_sensitive_filename_filter(
+    isolated_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The resolved destination must be checked for sensitive names."""
+    secret = create_file(
+        isolated_workspace, "private/id_rsa", b"synthetic-private-key"
+    )
+    alias = isolated_workspace / "metadata"
+    alias.symlink_to(secret)
+    _allow_synthetic_alias(monkeypatch, alias)
+
+    result = make_context(root=isolated_workspace).read_file(
+        alias, category="configuration"
+    )
+    assert result.success is False
+    assert result.content == b""
+
+
+def test_approved_alias_still_respects_byte_limit(
+    isolated_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trusted aliases must not increase the configured read budget."""
+    target = create_file(
+        isolated_workspace, "real/metadata", b"M" * 100
+    )
+    alias = isolated_workspace / "metadata"
+    alias.symlink_to(target)
+    _allow_synthetic_alias(monkeypatch, alias)
+
+    context = make_context(root=isolated_workspace, max_file_bytes=16)
+    result = context.read_file(alias, category="configuration")
+
+    assert result.success is True
+    assert len(result.content) == 16
+    assert result.truncated is True
+    assert context.statistics.total_bytes_read == 16
+
+
+def test_unapproved_nested_symlink_stays_blocked(
+    isolated_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Approving one link must not approve another link later in the path."""
+    target = create_file(
+        isolated_workspace, "real/metadata", b"nested-target"
+    )
+    second = isolated_workspace / "second"
+    second.symlink_to(target.parent, target_is_directory=True)
+    first = isolated_workspace / "first"
+    first.symlink_to(second, target_is_directory=True)
+    _allow_synthetic_alias(monkeypatch, first)
+
+    result = make_context(root=isolated_workspace).read_file(
+        first / "metadata", category="configuration"
+    )
+    assert result.success is False
+    assert result.content == b""
