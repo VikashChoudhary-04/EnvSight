@@ -1,8 +1,7 @@
-
 # EnvSight — Continuous Integration
 #
 # Runs syntax checks, installation checks, automated tests,
-# and a small synthetic performance benchmark.
+# a built-wheel installation smoke test, and a small synthetic benchmark.
 #
 # This workflow does not run privilege-escalation attempts,
 # live host scanning, or privileged collection.
@@ -75,6 +74,57 @@ jobs:
         run: |
           python -m envsight --version
 
+  wheel-install:
+    name: Built wheel smoke test — Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - "3.11"
+          - "3.12"
+          - "3.13"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build distributable wheel
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip wheel --no-deps --wheel-dir "${RUNNER_TEMP}/envsight-dist" .
+
+      - name: Install wheel in isolated virtual environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/envsight-wheel-venv"
+          shopt -s nullglob
+          wheels=("${RUNNER_TEMP}"/envsight-dist/envsight-*.whl)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "Expected exactly one EnvSight wheel; found ${#wheels[@]}." >&2
+            exit 1
+          fi
+          "${RUNNER_TEMP}/envsight-wheel-venv/bin/python" -m pip install --no-deps "${wheels[0]}"
+
+      - name: Verify installed distribution outside source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          "${RUNNER_TEMP}/envsight-wheel-venv/bin/python" -c 'import envsight, pathlib, sys; package = pathlib.Path(envsight.__file__).resolve(); prefix = pathlib.Path(sys.prefix).resolve(); assert package.is_relative_to(prefix), f"Package loaded outside isolated environment: {package}"; print(f"Installed EnvSight package: {package}")'
+          "${RUNNER_TEMP}/envsight-wheel-venv/bin/envsight" --help
+          "${RUNNER_TEMP}/envsight-wheel-venv/bin/envsight" --version
+          "${RUNNER_TEMP}/envsight-wheel-venv/bin/python" -m envsight --help
+
   tests:
     name: Automated tests — Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
@@ -119,6 +169,7 @@ jobs:
 
     needs:
       - syntax
+      - wheel-install
       - tests
 
     steps:
@@ -150,6 +201,7 @@ jobs:
 
     needs:
       - syntax
+      - wheel-install
       - tests
       - benchmark
 
@@ -157,16 +209,22 @@ jobs:
       - name: Display job outcomes
         env:
           SYNTAX_RESULT: ${{ needs.syntax.result }}
+          WHEEL_RESULT: ${{ needs.wheel-install.result }}
           TEST_RESULT: ${{ needs.tests.result }}
           BENCHMARK_RESULT: ${{ needs.benchmark.result }}
         run: |
           echo "EnvSight CI Summary"
           echo "==================="
           echo "Syntax:    ${SYNTAX_RESULT}"
+          echo "Wheel:     ${WHEEL_RESULT}"
           echo "Tests:     ${TEST_RESULT}"
           echo "Benchmark: ${BENCHMARK_RESULT}"
 
           if [ "${SYNTAX_RESULT}" != "success" ]; then
+            exit 1
+          fi
+
+          if [ "${WHEEL_RESULT}" != "success" ]; then
             exit 1
           fi
 
