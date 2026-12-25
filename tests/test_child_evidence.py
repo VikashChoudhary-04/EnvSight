@@ -12,7 +12,7 @@ from dataclasses import replace
 import pytest
 
 from envsight import child_evidence
-from envsight.child_collection import VerifiedChildCollection
+from envsight.child_collection import ChildCollectionError, VerifiedChildCollection
 from envsight.child_identity import VerifiedChildIdentity
 from envsight.child_launcher import LaunchedChild
 from envsight.evidence import EvidenceStore
@@ -113,14 +113,70 @@ def test_unapproved_fields_are_not_recorded(child, monkeypatch):
     assert len(result.observation_ids) == 12
 
 
-def test_collector_failure_leaves_store_empty(child, monkeypatch):
+@pytest.mark.parametrize(
+    "failure_message",
+    [
+        "Unmatched or unsuccessful child response.",
+        "Child kernel identity changed during collection.",
+        "Child collection could not be verified.",
+    ],
+)
+def test_collector_failure_is_wrapped_and_store_remains_empty(
+    child, monkeypatch, failure_message
+):
+    """Protocol and identity failures must reach orchestration as one error type."""
     def fail(_):
-        raise RuntimeError("collection rejected")
+        raise ChildCollectionError(failure_message)
+
     monkeypatch.setattr(child_evidence, "collect_child_process_status", fail)
     store = EvidenceStore()
-    with pytest.raises(RuntimeError, match="collection rejected"):
+    with pytest.raises(child_evidence.ChildEvidenceError) as captured:
+        child_evidence.ingest_child_process_status(child=child, evidence_store=store)
+
+    assert isinstance(captured.value.__cause__, ChildCollectionError)
+    assert failure_message not in str(captured.value)
+    assert store.snapshot()["observations"] == []
+    assert store.snapshot()["facts"] == []
+
+
+def test_unexpected_collector_programming_error_is_not_misclassified(child, monkeypatch):
+    """Unexpected errors are not silently converted to authentication failures."""
+    def fail(_):
+        raise RuntimeError("synthetic programming error")
+
+    monkeypatch.setattr(child_evidence, "collect_child_process_status", fail)
+    store = EvidenceStore()
+    with pytest.raises(RuntimeError, match="synthetic programming error"):
         child_evidence.ingest_child_process_status(child=child, evidence_store=store)
     assert store.snapshot()["observations"] == []
+
+
+def test_privilege_context_construction_failure_is_wrapped(child, monkeypatch):
+    """A failed context construction must never produce accepted evidence."""
+    def fail_context(*args, **kwargs):
+        raise ValueError("synthetic invalid context")
+
+    monkeypatch.setattr(child_evidence, "_context_from_collection", fail_context)
+    store = EvidenceStore()
+    with pytest.raises(child_evidence.ChildEvidenceError) as captured:
+        child_evidence.ingest_child_process_status(child=child, evidence_store=store)
+    assert isinstance(captured.value.__cause__, ValueError)
+    assert "synthetic invalid context" not in str(captured.value)
+    assert store.snapshot()["observations"] == []
+
+
+def test_evidence_source_construction_failure_is_wrapped(child, monkeypatch):
+    """A source/provenance failure must not leave normalized observations."""
+    def fail_source(*args, **kwargs):
+        raise ValueError("synthetic invalid provenance")
+
+    monkeypatch.setattr(child_evidence, "EvidenceSource", fail_source)
+    store = EvidenceStore()
+    with pytest.raises(child_evidence.ChildEvidenceError) as captured:
+        child_evidence.ingest_child_process_status(child=child, evidence_store=store)
+    assert isinstance(captured.value.__cause__, ValueError)
+    assert store.snapshot()["observations"] == []
+
 
 
 @pytest.mark.parametrize("bad_parent", ["", 42, False, [], {}])
