@@ -1,4 +1,3 @@
-
 """
 EnvSight — Offline HTML and JSON Reporting.
 
@@ -396,6 +395,129 @@ def _render_findings(
     return "".join(cards)
 
 
+
+# Human-readable labels and explanations are presentation-only. They never
+# change evidence, validation states, findings, or serialized JSON.
+_CATEGORY_LABELS = {
+    "os": "Operating System", "operating_system": "Operating System",
+    "hardware": "Hardware and Memory", "identity": "Identity and Privileges",
+    "kernel_security": "Kernel Hardening", "security_modules": "Security Modules",
+    "process_security": "Process Protections", "network": "Networking",
+    "services": "Services", "processes": "Running Processes",
+    "filesystem": "Filesystems", "filesystems": "Filesystems",
+    "executable_permissions": "Executable Permissions",
+    "directory_security": "Directory Security", "sudo": "Sudo Configuration",
+    "discovery": "Discovery", "system": "System Information",
+}
+
+_EXPLANATIONS = {
+    "kernel_pointer_restriction": "Controls restrictions on exposing kernel pointer addresses. A value of 0 means this specific restriction is disabled; it does not by itself prove an exploitable weakness.",
+    "ptrace_scope": "Controls restrictions on inspecting other processes with ptrace. Lower values generally permit broader tracing, subject to other permissions.",
+    "randomize_va_space": "Controls address-space layout randomization (ASLR). A value of 2 requests full randomization for supported memory regions.",
+    "selinux_active": "Shows whether SELinux is registered as an active Linux Security Module. Inactive SELinux does not mean other mandatory access controls are absent.",
+    "apparmor_enabled": "Shows whether AppArmor is enabled. This does not establish which profiles are enforced for individual processes.",
+    "no_new_privileges": "Indicates whether the inspected process has disabled acquisition of new privileges through execve.",
+    "seccomp_mode": "Shows the seccomp restriction mode of the inspected process, not every process on the system.",
+    "suid": "A set-user-ID executable can run with its file owner's identity. Its presence is not automatically a vulnerability.",
+}
+
+
+def _friendly_label(value: Any) -> str:
+    """Format known machine predicates without guessing their meaning."""
+    raw = str(value or "Unknown")
+    special = {"uid": "User ID (UID)", "euid": "Effective user ID (EUID)",
+               "gid": "Group ID (GID)", "egid": "Effective group ID (EGID)",
+               "lsm": "Linux Security Modules (LSM)",
+               "suid": "Set-user-ID (SUID)", "sgid": "Set-group-ID (SGID)",
+               "aslr": "Address-space randomization (ASLR)",
+               "ipv4": "IPv4", "ipv6": "IPv6", "cpu": "CPU",
+               "os": "Operating system", "sudo": "Sudo"}
+    return special.get(raw.lower(), raw.replace("_", " ").replace("-", " ").strip().capitalize())
+
+
+def _human_value(value: Any) -> str:
+    if value is True:
+        return "Yes (true)"
+    if value is False:
+        return "No (false)"
+    return _display(value)
+
+
+def _technical_details(record: Mapping[str, Any], *, label: str = "Technical evidence") -> str:
+    """Expose all record fields without making them the primary reading view."""
+    rows = "".join(
+        '<div class="detail-row"><dt>' + _display(_friendly_label(key)) +
+        '</dt><dd>' + _display(value) + '</dd></div>'
+        for key, value in sorted(record.items())
+    )
+    return ('<details class="technical"><summary>' + _display(label) +
+            '</summary><dl class="technical-grid">' + rows + '</dl></details>')
+
+
+def _render_intelligence(
+    observations: list[dict[str, Any]], facts: list[dict[str, Any]],
+    justifications: list[dict[str, Any]],
+) -> str:
+    """Present observed machine state by collection category, then conclusions."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for observation in observations:
+        category = str(observation.get("category") or "uncategorized")
+        groups.setdefault(category, []).append(observation)
+
+    parts = ['<section id="machine-inventory"><h2>Machine Configuration</h2>',
+             '<p class="muted">Values below were collected by EnvSight. '
+             'They describe the inspected environment at the time of the scan. '
+             'Open Technical evidence to see original values, sources, and identifiers.</p>']
+    for category in sorted(groups, key=lambda x: (_CATEGORY_LABELS.get(x, _friendly_label(x)).lower(), x)):
+        records = _sorted_records(groups[category])
+        title = _CATEGORY_LABELS.get(category, _friendly_label(category))
+        parts.append('<div class="inventory-group"><h3>' + _display(title) +
+                     ' <span class="count">(' + str(len(records)) + ' observations)</span></h3>')
+        # Native HTML details work offline and require no scripts.
+        parts.append('<div class="inventory-items">')
+        for observation in records:
+            attribute = str(observation.get("attribute") or "unknown")
+            subject = observation.get("subject", "unknown")
+            explanation = _EXPLANATIONS.get(attribute)
+            parts.append('<article class="inventory-item"><div class="item-main">'
+                         '<span class="item-name">' + _display(_friendly_label(attribute)) + '</span>'
+                         '<span class="item-value">' + _human_value(observation.get("value")) + '</span></div>'
+                         '<p class="item-subject">Subject: ' + _display(subject) + '</p>')
+            if explanation:
+                parts.append('<p class="explanation">' + _display(explanation) + '</p>')
+            parts.append(_technical_details(observation, label="Source and validation details"))
+            parts.append('</article>')
+        parts.append('</div></div>')
+    if not groups:
+        parts.append('<p class="empty">No machine observations were recorded.</p>')
+    parts.append('</section>')
+
+    derived = [f for f in facts if f.get("status") == "derived"]
+    observed = [f for f in facts if f.get("status") != "derived"]
+    justification_by_id = {str(j.get("identifier")): j for j in justifications}
+    parts.append('<section id="reasoning"><h2>Derived Intelligence</h2>'
+                 '<p class="muted">' + str(len(observed)) + ' non-derived fact records and ' +
+                 str(len(derived)) + ' derived fact records. Derived conclusions are '
+                 'reasoning results, not independently verified exploits.</p>')
+    if not derived:
+        parts.append('<p class="empty">No derived conclusions were recorded.</p>')
+    for fact in _sorted_records(derived):
+        predicate = str(fact.get("predicate") or "unknown")
+        parts.append('<article class="reasoning-card"><h3>' + _display(_friendly_label(predicate)) +
+                     '</h3><p><strong>Conclusion:</strong> ' + _human_value(fact.get("value")) +
+                     '</p><p><strong>Subject:</strong> ' + _display(fact.get("subject")) +
+                     '</p><p><strong>Validation:</strong> ' + _display(fact.get("validation")) + '</p>')
+        if predicate in _EXPLANATIONS:
+            parts.append('<p class="explanation">' + _display(_EXPLANATIONS[predicate]) + '</p>')
+        linked = [justification_by_id[str(jid)] for jid in fact.get("justification_ids", [])
+                  if str(jid) in justification_by_id]
+        for justification in linked:
+            parts.append(_technical_details(justification, label="Reasoning justification"))
+        parts.append(_technical_details(fact, label="Fact and supporting evidence IDs"))
+        parts.append('</article>')
+    parts.append('</section>')
+    return ''.join(parts)
+
 def _render_html(
     dataset: Mapping[str, Any],
     summary: ReportSummary,
@@ -417,6 +539,7 @@ def _render_html(
     observations = _as_records(
         dataset.get("observations")
     )
+    justifications = _as_records(dataset.get("justifications"))
     actions = _as_records(dataset.get("actions"))
     executions = _as_records(
         dataset.get("executions")
@@ -575,6 +698,8 @@ def _render_html(
         ),
         empty_message="No execution records available.",
     )
+
+    human_inventory = _render_intelligence(observations, facts, justifications)
 
     return """<!DOCTYPE html>
 <html lang="en">
@@ -753,6 +878,23 @@ footer {
   body { font-size: 12px; }
   section, .finding { break-inside: avoid; }
 }
+.inventory-group { border-top: 1px solid var(--border); padding: 20px 0; }
+.inventory-group h3 { margin-bottom: 12px; }
+.count { color: var(--muted); font-size: 13px; font-weight: normal; }
+.inventory-items { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,350px),1fr)); gap: 10px; }
+.inventory-item, .reasoning-card { border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft); padding: 14px; min-width: 0; overflow-wrap: anywhere; }
+.item-main { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.item-name { font-weight: 650; }
+.item-value { color: var(--accent); overflow-wrap: anywhere; }
+.item-subject { color: var(--muted); font-size: 12px; margin: 4px 0; }
+.explanation { font-size: 13px; line-height: 1.6; }
+.technical { margin-top: 10px; font-size: 12px; }
+.technical summary { color: var(--accent); cursor: pointer; }
+.technical-grid { display: grid; grid-template-columns: minmax(100px, 170px) minmax(0,1fr); gap: 7px 12px; margin: 12px 0 0; }
+.detail-row { display: contents; }
+.technical-grid dd { overflow-wrap: anywhere; }
+.reasoning-card { margin: 12px 0; }
+@media print { .technical:not([open]) { display: none; } }
 </style>
 </head>
 <body>
@@ -781,6 +923,7 @@ vulnerabilities. Missing data does not establish absence of risk.
 </p>
 </header>
 <div class="metrics">""" + metric_cards + """</div>
+""" + human_inventory + """
 <section>
 <h2>Security Assessment Findings</h2>
 """ + _render_findings(findings) + """
@@ -798,8 +941,10 @@ vulnerabilities. Missing data does not establish absence of risk.
 """ + contradictions_table + """
 </section>
 <section>
-<h2>Facts and Derived Conclusions</h2>
+<details><summary>Fact Records (Technical Appendix)</summary>
+<p class="muted">The full fact set is available in report.json. This is a bounded audit preview.</p>
 """ + facts_table + """
+</details>
 </section>
 <section>
 <h2>Privilege Contexts</h2>
@@ -814,8 +959,9 @@ vulnerabilities. Missing data does not establish absence of risk.
  """ + child_workflow_table + """
 </section>
 <section>
-<h2>Collected Observations</h2>
+<details><summary>Observation Records (Technical Appendix)</summary>
  """ + observations_table + """
+</details>
 </section>
 <section>
 <h2>Inspection Actions</h2>
