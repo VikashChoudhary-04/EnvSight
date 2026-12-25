@@ -9,7 +9,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .child_collection import VerifiedChildCollection, collect_child_process_status
+from .child_collection import (
+    ChildCollectionError,
+    VerifiedChildCollection,
+    collect_child_process_status,
+)
 from .child_launcher import LaunchedChild
 from .evidence import EvidenceStore
 from .models import (
@@ -95,24 +99,30 @@ def ingest_child_process_status(
     ):
         raise ValueError("Parent context ID must be a nonempty string or None.")
 
-    # This is the only entry point for child results: authentication and
-    # pre/post identity checks happen inside this function's dependency.
-    collection = collect_child_process_status(child)
-    context = _context_from_collection(
-        collection, parent_context_id=parent_context_id
-    )
-    subject = f"child-process:{collection.identity.pid}:{collection.identity.start_time_ticks}"
-    source = EvidenceSource(
-        source_type="authenticated_child_procfs",
-        locator=collection.source,
-        collector="child_process_security_status",
-        privilege_context_id=context.identifier,
-    )
-    observation_ids: list[str] = []
-    evidence_ids: list[str] = []
-    fact_ids: list[str] = []
+    # Normalize authentication, protocol, and collection failures at this
+    # boundary so orchestration can fail closed without exposing child data.
+    try:
+        collection = collect_child_process_status(child)
+    except ChildCollectionError as exc:
+        raise ChildEvidenceError(
+            "Authenticated child collection failed; discard this run's store."
+        ) from exc
 
     try:
+        context = _context_from_collection(
+            collection, parent_context_id=parent_context_id
+        )
+        subject = f"child-process:{collection.identity.pid}:{collection.identity.start_time_ticks}"
+        source = EvidenceSource(
+            source_type="authenticated_child_procfs",
+            locator=collection.source,
+            collector="child_process_security_status",
+            privilege_context_id=context.identifier,
+        )
+        observation_ids: list[str] = []
+        evidence_ids: list[str] = []
+        fact_ids: list[str] = []
+
         for name in _RECORDED_FIELDS:
             value = collection.fields.get(name)
             if value is None:
