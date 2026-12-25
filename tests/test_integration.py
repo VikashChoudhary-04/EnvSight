@@ -1323,3 +1323,153 @@ def test_child_workflow_rejects_unverified_parent_before_launch(
     assert result.state == ChildWorkflowState.BLOCKED
     assert result.evidence_store is None
     assert result.privilege_transition_demonstrated is False
+
+# ---------------------------------------------------------------------
+# Production CLI dataset assembly -> offline reports
+# ---------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("profile", "operation", "expected_status"),
+    [
+        (OperationalProfile.STANDALONE, "standalone", "not_applicable"),
+        (OperationalProfile.EXTENDED, "collect", "not_applicable"),
+        (OperationalProfile.EXTENDED, "assess-privesc", "not_configured"),
+    ],
+)
+def test_production_dataset_assembly_to_reports_preserves_child_default_deny(
+    tmp_path: Path,
+    profile: OperationalProfile,
+    operation: str,
+    expected_status: str,
+) -> None:
+    """The real CLI dataset builder and report writer agree on child status.
+
+    Synthetic dependencies replace collection and execution; no host inspection,
+    subprocess, or privilege transition is performed.
+    """
+    from envsight.models import PrivilegeContext
+
+    store = EvidenceStore()
+    observation, fact = add_observed(
+        store,
+        predicate="integration_identity_marker",
+        value="synthetic",
+    )
+
+    class SyntheticCollectionContext:
+        def coverage_snapshot(self):
+            return ()
+
+        def limitations_snapshot(self):
+            return ()
+
+    class SyntheticDiscovery:
+        def actions(self):
+            return ()
+
+        def executions(self):
+            return ()
+
+    class SyntheticAssessment:
+        def findings(self):
+            return ()
+
+    parent = PrivilegeContext(
+        identifier="synthetic-verified-parent",
+        uid=1000,
+        euid=1000,
+        gid=1000,
+        egid=1000,
+        verified=True,
+        verification_method="synthetic_test_fixture",
+    )
+    limitations: list[str] = []
+
+    dataset = cli._build_dataset(
+        run_id=f"synthetic-{operation}",
+        profile=profile,
+        operation=operation,
+        started_at="2026-01-01T00:00:00+00:00",
+        evidence_store=store,
+        collection_context=SyntheticCollectionContext(),
+        privilege_context=parent,
+        discovery_engine=SyntheticDiscovery(),
+        assessment_engine=SyntheticAssessment(),
+        limitations=limitations,
+    )
+
+    # Production assembly must restore typed evidence and retain provenance.
+    assert any(item.identifier == observation.identifier for item in dataset.observations)
+    assert any(item.identifier == fact.identifier for item in dataset.facts)
+    assert len(dataset.privilege_contexts) == 1
+    assert dataset.privilege_contexts[0].identifier == parent.identifier
+
+    paths = write_reports(dataset, output_root=tmp_path)
+    payload = report_payload(paths.json_path)
+    workflow = payload["metadata"]["child_workflow"]
+
+    assert workflow["status"] == expected_status
+    assert workflow["attempted"] is False
+    assert workflow["privileged_child_verified"] is False
+    assert workflow["privilege_transition_demonstrated"] is False
+    assert payload["metadata"]["privileged_transition_demonstrated"] is False
+    assert payload["metadata"]["privileged_child_session_available"] is False
+    assert len(payload["privilege_contexts"]) == 1
+    assert payload["privilege_contexts"][0]["identifier"] == parent.identifier
+    assert any(item["identifier"] == observation.identifier for item in payload["observations"])
+    assert any(item["identifier"] == fact.identifier for item in payload["facts"])
+
+    html_report = paths.html_path.read_text(encoding="utf-8")
+    assert "Privilege Contexts" in html_report
+    assert "Child Workflow" in html_report
+    assert parent.identifier in html_report
+    assert "<script" not in html_report.lower()
+    assert "https://" not in html_report
+    assert "http://" not in html_report
+
+
+def test_production_dataset_builder_does_not_modify_source_evidence() -> None:
+    """Dataset assembly must not mutate the primary evidence store."""
+    from envsight.models import PrivilegeContext
+
+    store = EvidenceStore()
+    add_observed(store, predicate="source_unchanged", value=True)
+    before = store.snapshot()
+
+    class EmptyContext:
+        def coverage_snapshot(self):
+            return ()
+
+        def limitations_snapshot(self):
+            return ()
+
+    class EmptyDiscovery:
+        def actions(self):
+            return ()
+
+        def executions(self):
+            return ()
+
+    class EmptyAssessment:
+        def findings(self):
+            return ()
+
+    cli._build_dataset(
+        run_id="immutable-source-test",
+        profile=OperationalProfile.STANDALONE,
+        operation="standalone",
+        started_at="2026-01-01T00:00:00+00:00",
+        evidence_store=store,
+        collection_context=EmptyContext(),
+        privilege_context=PrivilegeContext(
+            identifier="test-parent", uid=1000, euid=1000,
+            gid=1000, egid=1000, verified=True,
+            verification_method="synthetic_test_fixture",
+        ),
+        discovery_engine=EmptyDiscovery(),
+        assessment_engine=EmptyAssessment(),
+        limitations=[],
+    )
+
+    assert store.snapshot() == before
+
