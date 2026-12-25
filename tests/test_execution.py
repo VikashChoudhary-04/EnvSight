@@ -666,6 +666,11 @@ def test_launch_uses_shell_free_argument_vector(
         captured.append((args, kwargs))
         raise FileNotFoundError("Synthetic test stop.")
 
+    # Mock trusted-file precondition to test launch behavior independently.
+    monkeypatch.setattr(
+        "envsight.executor._trusted_executable_path",
+        lambda path: path == "/usr/bin/uname",
+    )
     monkeypatch.setattr(
         subprocess,
         "Popen",
@@ -702,6 +707,11 @@ def test_launch_does_not_inherit_unrestricted_environment(
         captured.update(kwargs)
         raise FileNotFoundError("Synthetic test stop.")
 
+    # Mock trusted-file precondition to test launch behavior independently.
+    monkeypatch.setattr(
+        "envsight.executor._trusted_executable_path",
+        lambda path: path == "/usr/bin/uname",
+    )
     monkeypatch.setattr(
         subprocess,
         "Popen",
@@ -735,6 +745,11 @@ def test_launch_isolates_process_group(
         captured.update(kwargs)
         raise FileNotFoundError("Synthetic test stop.")
 
+    # Mock trusted-file precondition to test launch behavior independently.
+    monkeypatch.setattr(
+        "envsight.executor._trusted_executable_path",
+        lambda path: path == "/usr/bin/uname",
+    )
     monkeypatch.setattr(
         subprocess,
         "Popen",
@@ -1181,6 +1196,11 @@ def test_executor_matching_kernel_identity_reaches_mocked_launch(
         attempts.append(argv)
         raise FileNotFoundError("Synthetic launch interception.")
 
+    # Mock trusted-file precondition to test launch behavior independently.
+    monkeypatch.setattr(
+        "envsight.executor._trusted_executable_path",
+        lambda path: path == "/usr/bin/uname",
+    )
     monkeypatch.setattr(subprocess, "Popen", synthetic_launch)
     context = _synthetic_kernel_context()
 
