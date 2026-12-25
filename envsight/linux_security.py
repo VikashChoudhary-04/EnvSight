@@ -483,15 +483,15 @@ class LinuxSecurityModuleCollector:
 
     def collect(self, context: CollectionContext) -> None:
         """Collect LSM, AppArmor, and SELinux visibility data."""
-        self._collect_active_modules(context)
+        active_modules = self._collect_active_modules(context)
         self._collect_apparmor(context)
-        self._collect_selinux(context)
+        self._collect_selinux(context, active_modules=active_modules)
 
     def _collect_active_modules(
         self,
         context: CollectionContext,
-    ) -> None:
-        """Inspect the kernel's reported LSM ordering."""
+    ) -> frozenset[str] | None:
+        """Return the complete, validated kernel LSM list, if readable."""
         path = "/sys/kernel/security/lsm"
 
         text = _read_security_text(
@@ -502,19 +502,21 @@ class LinuxSecurityModuleCollector:
         )
 
         if text is None:
-            return
+            return None
 
-        modules = [
-            item.strip()
-            for item in text.strip().split(",")
-            if (
-                item.strip()
-                and _SAFE_IDENTIFIER.fullmatch(item.strip())
+        # Do not treat a partially parsed or malformed list as
+        # evidence that a module is absent.
+        modules = [item.strip() for item in text.strip().split(",")]
+        if not modules or any(
+            not item or not _SAFE_IDENTIFIER.fullmatch(item)
+            for item in modules
+        ):
+            context.record_limitation(
+                category=self.category,
+                description="Unrecognized active Linux security module list",
+                reason="The kernel LSM list was empty or malformed.",
             )
-        ]
-
-        if not modules:
-            return
+            return None
 
         _observe(
             context,
@@ -526,6 +528,8 @@ class LinuxSecurityModuleCollector:
             locator=path,
             source_type="securityfs",
         )
+
+        return frozenset(modules)
 
     def _collect_apparmor(
         self,
@@ -563,8 +567,30 @@ class LinuxSecurityModuleCollector:
     def _collect_selinux(
         self,
         context: CollectionContext,
+        *,
+        active_modules: frozenset[str] | None,
     ) -> None:
-        """Inspect SELinux enforcement metadata when available."""
+        """Inspect SELinux only when kernel LSM evidence permits it."""
+        if active_modules is not None:
+            _observe(
+                context,
+                collector=self.name,
+                category=self.category,
+                subject="local-host",
+                attribute="selinux_active",
+                value=("selinux" in active_modules),
+                locator="/sys/kernel/security/lsm",
+                source_type="securityfs",
+            )
+
+            if "selinux" not in active_modules:
+                # A complete kernel-reported LSM list establishes
+                # non-activation. The absent selinuxfs interface is
+                # expected and is not a failed collection attempt.
+                return
+
+        # Unknown LSM state must not be mistaken for SELinux absence.
+        # Continue inspecting the enforcement interface as before.
         path = "/sys/fs/selinux/enforce"
 
         value = _read_integer(
