@@ -52,7 +52,7 @@ def test_registered_read_only_action_is_allowed():
 
 
 @pytest.mark.parametrize(
-    ("request", "expected"),
+    ("action_request", "expected"),
     [
         (action(approved=False), PolicyDecisionCode.ACTION_NOT_APPROVED),
         (action(name="unknown"), PolicyDecisionCode.UNREGISTERED_ACTION),
@@ -62,8 +62,8 @@ def test_registered_read_only_action_is_allowed():
         (action(max_output_bytes=65537), PolicyDecisionCode.RESOURCE_LIMIT_EXCEEDED),
     ],
 )
-def test_read_only_action_denial_cases(request, expected):
-    result = decision(request)
+def test_read_only_action_denial_cases(action_request, expected):
+    result = decision(action_request)
     assert result.allowed is False
     assert result.code == expected
 
