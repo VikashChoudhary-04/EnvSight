@@ -1,4 +1,3 @@
-
 """
 EnvSight — Report Generation and Output Integrity Tests.
 
@@ -984,3 +983,58 @@ def test_report_does_not_claim_candidate_is_exploited(
     assert findings
 
     assert findings[0]["state"] == FindingState.CANDIDATE.value
+
+# ---------------------------------------------------------------------
+# Human-readable environment intelligence regression tests
+# ---------------------------------------------------------------------
+
+def test_html_groups_observations_and_explains_kernel_setting(
+    report_output_directory: Path,
+) -> None:
+    dataset = make_dataset()
+    add_evidence(dataset, predicate="kernel_pointer_restriction", value=0)
+    rendered = read_html(write_dataset(dataset, report_output_directory))
+    assert "Machine Configuration" in rendered
+    assert "System Information" in rendered
+    assert "Kernel pointer restriction" in rendered
+    assert "kernel pointer addresses" in rendered
+    assert "Source and validation details" in rendered
+
+
+def test_html_derived_conclusions_are_separate_from_observations(
+    report_output_directory: Path,
+) -> None:
+    dataset = make_dataset()
+    _, evidence, fact = add_evidence(dataset)
+    dataset.facts.append(replace(
+        fact,
+        identifier=stable_identifier("fact", "derived", "synthetic"),
+        status=FactStatus.DERIVED,
+        predicate="synthetic_derived_conclusion",
+        evidence_ids=(evidence.identifier,),
+    ))
+    rendered = read_html(write_dataset(dataset, report_output_directory))
+    assert "Derived Intelligence" in rendered
+    assert "Synthetic derived conclusion" in rendered
+    assert "Fact and supporting evidence IDs" in rendered
+    assert "Fact Records (Technical Appendix)" in rendered
+
+
+def test_html_human_inventory_still_escapes_untrusted_values(
+    report_output_directory: Path,
+) -> None:
+    dataset = make_dataset()
+    add_evidence(dataset, predicate="test_markup", value='<svg onload="alert(1)">')
+    rendered = read_html(write_dataset(dataset, report_output_directory))
+    assert '<svg onload="alert(1)">' not in rendered
+    assert '&lt;svg' in rendered
+
+
+def test_html_human_inventory_does_not_add_scripts(
+    report_output_directory: Path,
+) -> None:
+    dataset = make_dataset()
+    add_evidence(dataset)
+    rendered = read_html(write_dataset(dataset, report_output_directory))
+    assert '<script' not in rendered.lower()
+    assert "script-src 'none'" in rendered
