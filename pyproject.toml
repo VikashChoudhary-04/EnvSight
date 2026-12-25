@@ -1,4 +1,3 @@
-
 # EnvSight — Recursive Environment Intelligence Engine
 #
 # This file defines EnvSight's Python package metadata, installation
@@ -17,7 +16,7 @@ name = "envsight"
 version = "0.1.0"
 description = "Offline-first Linux environment intelligence engine with recursive evidence reasoning and adaptive discovery."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [
     { name = "Vikash Choudhary" }
@@ -38,7 +37,6 @@ classifiers = [
     "Intended Audience :: System Administrators",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
