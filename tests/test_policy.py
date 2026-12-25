@@ -179,3 +179,104 @@ def test_filesystem_roots_reject_parent_traversal(tmp_path):
     assert is_path_within_roots(str(root / "file"), (str(root),)) is True
     assert is_path_within_roots(str(root / ".." / "outside"), (str(root),)) is False
     assert is_path_within_roots("relative/path", (str(root),)) is False
+
+
+# -----------------------------------------------------------------------------
+# Strict configuration validation regression coverage
+# -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "max_action_output_bytes",
+        "max_actions_per_run",
+        "max_files_per_run",
+        "max_file_bytes",
+        "max_total_file_bytes",
+        "max_directory_depth",
+        "max_discovery_depth",
+        "max_discovery_iterations",
+        "max_reasoning_iterations",
+        "max_facts",
+    ],
+)
+@pytest.mark.parametrize("invalid_value", [0, -1, 1.5, True, False, "5", None, float("inf"), float("nan")])
+def test_integer_resource_limits_reject_invalid_values(field_name, invalid_value):
+    """Every count, byte, and depth limit requires a positive integer."""
+    with pytest.raises(ValueError):
+        ResourceLimits(**{field_name: invalid_value})
+
+
+@pytest.mark.parametrize("invalid_seconds", [0, -0.5, True, False, "1", None, float("inf"), -float("inf"), float("nan")])
+def test_action_timeout_rejects_invalid_values(invalid_seconds):
+    """Timeouts must be positive, numeric, finite, and not booleans."""
+    with pytest.raises(ValueError):
+        ResourceLimits(max_action_seconds=invalid_seconds)
+
+
+@pytest.mark.parametrize("valid_seconds", [0.001, 1, 1.5, 15.0])
+def test_action_timeout_accepts_positive_finite_numbers(valid_seconds):
+    assert ResourceLimits(max_action_seconds=valid_seconds).max_action_seconds == valid_seconds
+
+
+def test_integer_resource_limits_accept_positive_integer_boundaries():
+    fields = (
+        "max_action_output_bytes", "max_actions_per_run", "max_files_per_run",
+        "max_file_bytes", "max_total_file_bytes", "max_directory_depth",
+        "max_discovery_depth", "max_discovery_iterations",
+        "max_reasoning_iterations", "max_facts",
+    )
+    limits = ResourceLimits(**{name: 1 for name in fields})
+    assert all(getattr(limits, name) == 1 for name in fields)
+
+
+@pytest.mark.parametrize("invalid_class", ["read_only", "privileged_read", None, 1, True])
+def test_registration_rejects_non_enum_action_class(invalid_class):
+    with pytest.raises(ValueError):
+        RegisteredAction(
+            name="invalid_class", executable="/usr/bin/id",
+            action_class=invalid_class,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_profiles",
+    [(), [], [OperationalProfile.STANDALONE], ("standalone",),
+     (OperationalProfile.STANDALONE, "extended"), None, "standalone"],
+)
+def test_registration_rejects_invalid_profile_collections(invalid_profiles):
+    with pytest.raises(ValueError):
+        RegisteredAction(
+            name="invalid_profiles", executable="/usr/bin/id",
+            action_class=ActionClass.READ_ONLY,
+            allowed_profiles=invalid_profiles,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_sets",
+    [(), [], None, ([],), (["-a"],), (("-a",), ["-r"]),
+     (("-a", 5),), (("--unsafe;",),), ("-a",)],
+)
+def test_registration_rejects_invalid_argument_set_structures(invalid_sets):
+    with pytest.raises((ValueError, TypeError)):
+        RegisteredAction(
+            name="invalid_arguments", executable="/usr/bin/id",
+            action_class=ActionClass.READ_ONLY,
+            allowed_argument_sets=invalid_sets,
+        )
+
+
+def test_registration_accepts_valid_strict_configuration():
+    registration = RegisteredAction(
+        name="strict_valid", executable="/usr/bin/id",
+        action_class=ActionClass.READ_ONLY,
+        allowed_argument_sets=((), ("-a",)),
+        allowed_profiles=(OperationalProfile.STANDALONE,),
+        description="Valid read-only test registration.",
+    )
+    engine = PolicyEngine(build_default_policy(), actions=(registration,))
+    result = engine.evaluate(action(name="strict_valid", executable="/usr/bin/id", arguments=()))
+    assert result.allowed is True
+    assert result.code == PolicyDecisionCode.ALLOWED
