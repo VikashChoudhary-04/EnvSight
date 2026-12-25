@@ -1100,3 +1100,145 @@ def test_coordinator_does_not_retry_failed_transition(
     assert first.state == TransitionState.FAILED
     assert second == first
     assert len(executor.actions) == 1
+
+# ---------------------------------------------------------------------
+# Executor process-identity boundary regressions
+# ---------------------------------------------------------------------
+
+
+def _synthetic_kernel_context(**changes: Any) -> PrivilegeContext:
+    """Identity fixture independent of the machine running GitHub Actions."""
+    context = PrivilegeContext(
+        identifier="synthetic-kernel-identity",
+        uid=1000,
+        euid=1000,
+        gid=1000,
+        egid=1000,
+        groups=(10, 20),
+        verified=True,
+        verification_method="kernel_process_identity",
+    )
+    return replace(context, **changes)
+
+
+def _mock_process_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use deterministic synthetic OS identity instead of CI runner identity."""
+    from envsight import executor as executor_module
+
+    monkeypatch.setattr(executor_module.os, "getuid", lambda: 1000)
+    monkeypatch.setattr(executor_module.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(executor_module.os, "getgid", lambda: 1000)
+    monkeypatch.setattr(executor_module.os, "getegid", lambda: 1000)
+    monkeypatch.setattr(executor_module.os, "getgroups", lambda: [20, 10])
+
+
+@pytest.mark.parametrize(
+    ("changes"),
+    [
+        {"verified": False},
+        {"verification_method": "synthetic_test"},
+        {"uid": 1001},
+        {"euid": 1001},
+        {"gid": 1001},
+        {"egid": 1001},
+        {"groups": (10, 30)},
+    ],
+    ids=[
+        "unverified", "unsupported-verification", "uid", "euid",
+        "gid", "egid", "supplementary-groups",
+    ],
+)
+def test_executor_rejects_untrusted_or_mismatched_process_identity(
+    safe_executor: SecureExecutor,
+    safe_action: InspectionAction,
+    subprocess_guard: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    changes: dict[str, Any],
+) -> None:
+    """Even policy-approved read-only actions cannot use a false identity."""
+    _mock_process_identity(monkeypatch)
+    context = _synthetic_kernel_context(**changes)
+
+    record = safe_executor.execute(safe_action, privilege_context=context)
+
+    assert record.status == ActionStatus.BLOCKED
+    assert record.failure_category == FailureCategory.POLICY_RESTRICTED
+    assert record.privilege_context_id == context.identifier
+    assert subprocess_guard == []
+    assert safe_executor.attempted_actions == 0
+
+
+def test_executor_matching_kernel_identity_reaches_mocked_launch(
+    safe_executor: SecureExecutor,
+    safe_action: InspectionAction,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A valid context passes both checks; the fake prevents execution."""
+    _mock_process_identity(monkeypatch)
+    attempts: list[list[str]] = []
+
+    def synthetic_launch(argv: list[str], **kwargs: Any) -> Any:
+        attempts.append(argv)
+        raise FileNotFoundError("Synthetic launch interception.")
+
+    monkeypatch.setattr(subprocess, "Popen", synthetic_launch)
+    context = _synthetic_kernel_context()
+
+    record = safe_executor.execute(safe_action, privilege_context=context)
+
+    assert attempts == [["/usr/bin/uname", "-r"]]
+    assert record.status == ActionStatus.FAILED
+    assert record.failure_category == FailureCategory.EXECUTABLE_MISSING
+    assert safe_executor.attempted_actions == 1
+
+
+def test_executor_rechecks_identity_after_budget_reservation(
+    safe_executor: SecureExecutor,
+    safe_action: InspectionAction,
+    subprocess_guard: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An identity change between checks must block subprocess creation."""
+    _mock_process_identity(monkeypatch)
+    from envsight import executor as executor_module
+
+    calls = 0
+
+    def changing_uid() -> int:
+        nonlocal calls
+        calls += 1
+        return 1000 if calls == 1 else 1001
+
+    monkeypatch.setattr(executor_module.os, "getuid", changing_uid)
+    context = _synthetic_kernel_context()
+
+    record = safe_executor.execute(safe_action, privilege_context=context)
+
+    assert calls >= 2
+    assert record.status == ActionStatus.BLOCKED
+    assert record.failure_category == FailureCategory.POLICY_RESTRICTED
+    assert subprocess_guard == []
+    assert safe_executor.attempted_actions == 1
+
+
+def test_executor_rejects_unavailable_identity_api(
+    safe_executor: SecureExecutor,
+    safe_action: InspectionAction,
+    subprocess_guard: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OS identity lookup error must fail closed without a subprocess."""
+    _mock_process_identity(monkeypatch)
+    from envsight import executor as executor_module
+
+    def unavailable_groups() -> list[int]:
+        raise OSError("Synthetic identity lookup failure")
+
+    monkeypatch.setattr(executor_module.os, "getgroups", unavailable_groups)
+    record = safe_executor.execute(
+        safe_action, privilege_context=_synthetic_kernel_context()
+    )
+
+    assert record.status == ActionStatus.BLOCKED
+    assert record.failure_category == FailureCategory.POLICY_RESTRICTED
+    assert subprocess_guard == []
