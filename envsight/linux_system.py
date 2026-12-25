@@ -1,4 +1,3 @@
-
 """
 EnvSight — Linux System Information Collectors.
 
@@ -449,13 +448,15 @@ class ProcessCollector:
         """Enumerate a bounded set of visible process names."""
         try:
             with os.scandir("/proc") as entries:
-                process_ids = sorted(
-                    (
-                        int(entry.name)
-                        for entry in entries
-                        if entry.name.isdecimal()
-                    )
-                )[:MAX_PROCESSES]
+                visible_process_ids = sorted(
+                    int(entry.name)
+                    for entry in entries
+                    if entry.name.isdecimal()
+                )
+                process_limit_exceeded = (
+                    len(visible_process_ids) > MAX_PROCESSES
+                )
+                process_ids = visible_process_ids[:MAX_PROCESSES]
 
         except OSError:
             context.record_limitation(
@@ -465,13 +466,13 @@ class ProcessCollector:
             )
             return
 
-        if len(process_ids) == MAX_PROCESSES:
+        if process_limit_exceeded:
             context.record_limitation(
                 category=self.category,
                 description="Process enumeration bounded",
                 reason=(
-                    "The process inspection limit may have "
-                    "excluded additional processes."
+                    "Additional processes were excluded by "
+                    "the configured inspection limit."
                 ),
             )
 
