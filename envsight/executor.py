@@ -91,6 +91,26 @@ def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
+def _matches_current_process(context: PrivilegeContext) -> bool:
+    """Require kernel-derived identity that still matches this process.
+
+    This is a pre-launch check, not an atomic guarantee about a subsequent
+    exec or an independently verified child process.
+    """
+    if not context.verified or context.verification_method != "kernel_process_identity":
+        return False
+    try:
+        return (
+            context.uid == os.getuid()
+            and context.euid == os.geteuid()
+            and context.gid == os.getgid()
+            and context.egid == os.getegid()
+            and tuple(sorted(context.groups)) == tuple(sorted(set(os.getgroups())))
+        )
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 class SecureExecutor:
     """Execute trusted, policy-approved inspection actions with run budgets."""
 
@@ -129,6 +149,17 @@ class SecureExecutor:
                 failure_category=FailureCategory.POLICY_RESTRICTED,
                 reason=decision.reason,
             )
+        if privilege_context is not None and not _matches_current_process(privilege_context):
+            return ExecutionRecord(
+                identifier=execution_id, action_id=action.identifier,
+                status=ActionStatus.BLOCKED, privilege_context_id=context_id,
+                started_at=started_at, finished_at=_timestamp(),
+                failure_category=FailureCategory.POLICY_RESTRICTED,
+                reason=(
+                    "The supplied privilege context is not a verified match "
+                    "for the current executing process."
+                ),
+            )
         with self._budget_lock:
             maximum = self._policy_engine.policy.limits.max_actions_per_run
             if self._attempted_actions >= maximum:
@@ -140,6 +171,14 @@ class SecureExecutor:
                     reason="The per-run action budget is exhausted.",
                 )
             self._attempted_actions += 1
+        if privilege_context is not None and not _matches_current_process(privilege_context):
+            return ExecutionRecord(
+                identifier=execution_id, action_id=action.identifier,
+                status=ActionStatus.BLOCKED, privilege_context_id=context_id,
+                started_at=started_at, finished_at=_timestamp(),
+                failure_category=FailureCategory.POLICY_RESTRICTED,
+                reason="The executing process identity changed before launch.",
+            )
         try:
             process = subprocess.Popen(
                 [action.executable, *action.arguments],
