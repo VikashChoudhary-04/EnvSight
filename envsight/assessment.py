@@ -1,4 +1,3 @@
-
 """
 EnvSight — Evidence-Based Linux Privilege Assessment.
 
@@ -682,65 +681,81 @@ def _root_suid_candidates(
     facts: Mapping[str, tuple[Fact, ...]],
 ) -> Iterable[AssessmentCandidate]:
     """
-    Correlate root-owned executable and SUID metadata.
+    Correlate root-owned SUID executables without double-counting aliases.
 
-    A root-owned SUID executable is an assessment candidate,
-    not evidence of an exploitable flaw.
-
-    The candidate does not request execution of the binary.
+    Two paths are grouped only when each has exactly one matching,
+    well-formed filesystem identity. Missing or contradictory identity
+    evidence leaves the paths separate. No filesystem operations occur.
     """
+    predicates = (
+        "root_suid_review_candidate",
+        "setuid",
+        "owner_uid",
+        "file_type",
+        "filesystem_identity",
+    )
     all_facts = tuple(
-        fact
-        for predicate in (
-            "root_suid_review_candidate",
-            "setuid",
-            "owner_uid",
-            "file_type",
-        )
+        fact for predicate in predicates
         for fact in facts.get(predicate, ())
     )
-
     by_subject = _facts_by_subject(all_facts)
+
+    # A group contains (path, supporting IDs) pairs.
+    grouped: dict[tuple[str, str], list[tuple[str, tuple[str, ...]]]] = {}
 
     for subject, attributes in sorted(by_subject.items()):
         if not subject.startswith("executable:"):
             continue
 
-        candidates = _matching(
-            attributes.get("root_suid_review_candidate", ()),
-            True,
+        candidate = _matching(
+            attributes.get("root_suid_review_candidate", ()), True
         )
-
-        if not candidates:
-            continue
-
-        suid = _matching(
-            attributes.get("setuid", ()),
-            True,
-        )
-
-        owner = _matching(
-            attributes.get("owner_uid", ()),
-            0,
-        )
-
+        suid = _matching(attributes.get("setuid", ()), True)
+        owner = _matching(attributes.get("owner_uid", ()), 0)
         regular = _matching(
-            attributes.get("file_type", ()),
-            "regular_file",
+            attributes.get("file_type", ()), "regular_file"
         )
-
-        if not (suid and owner and regular):
+        if not (candidate and suid and owner and regular):
             continue
 
         path = subject.removeprefix("executable:")
-
         supporting_ids = _unique_ids(
-            (
-                candidates[0].identifier,
-                suid[0].identifier,
-                owner[0].identifier,
-                regular[0].identifier,
-            )
+            fact.identifier
+            for matches in (candidate, suid, owner, regular)
+            for fact in matches
+        )
+
+        identities = attributes.get("filesystem_identity", ())
+        identity_values = {fact.value for fact in identities
+                           if isinstance(fact.value, str)}
+        valid_identity = None
+        if len(identities) == 1 and len(identity_values) == 1:
+            value = next(iter(identity_values))
+            parts = value.split(":")
+            if (
+                len(parts) == 2
+                and all(part.isascii() and part.isdecimal() for part in parts)
+            ):
+                valid_identity = (int(parts[0]), int(parts[1]))
+                supporting_ids = _unique_ids(
+                    supporting_ids + (identities[0].identifier,)
+                )
+
+        # Namespaced keys prevent an identity-less path from
+        # accidentally merging with a valid filesystem identity.
+        key = (
+            ("identity", f"{valid_identity[0]}:{valid_identity[1]}")
+            if valid_identity is not None
+            else ("path", path)
+        )
+        grouped.setdefault(key, []).append((path, supporting_ids))
+
+    for members in sorted(grouped.values(), key=lambda group: min(p for p, _ in group)):
+        paths = tuple(sorted(path for path, _ in members))
+        supporting_ids = _unique_ids(
+            identifier
+            for _, identifiers in members
+            for identifier in identifiers
         )
 
         yield AssessmentCandidate(
@@ -752,9 +767,9 @@ def _root_suid_candidates(
                 "may be expected and does not establish a "
                 "privilege-escalation vulnerability."
             ),
-            affected_component=path,
+            affected_component=paths[0],
             supporting_fact_ids=supporting_ids,
-            relevant_paths=(path,),
+            relevant_paths=paths,
             prerequisites=(
                 "Confirm the executable is an intended SUID binary.",
                 "Review ownership, integrity, and trusted execution paths.",
