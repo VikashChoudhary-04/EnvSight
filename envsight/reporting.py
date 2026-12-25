@@ -421,6 +421,54 @@ def _render_html(
     executions = _as_records(
         dataset.get("executions")
     )
+    privilege_contexts = _as_records(dataset.get("privilege_contexts"))
+    metadata = dataset.get("metadata")
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    child_workflow = metadata.get("child_workflow")
+    if not isinstance(child_workflow, Mapping):
+        child_workflow = {}
+
+    # Render only supplied metadata. A verified child is not a verified
+    # privilege transition, even when its effective UID is zero.
+    child_status = child_workflow.get("status", "not_reported")
+    child_attempted = child_workflow.get("attempted", False)
+    child_verified = child_workflow.get("privileged_child_verified", False)
+    transition_claim = child_workflow.get("privilege_transition_demonstrated", False)
+    transition_status = (
+        "Claimed in metadata; independently verify before relying on this report"
+        if transition_claim is True
+        else "Not demonstrated"
+    )
+    child_workflow_table = _render_table(
+        [{
+            "status": child_status,
+            "attempted": child_attempted,
+            "privileged_child_verified": child_verified,
+            "transition": transition_status,
+        }],
+        (
+            ("status", "Workflow status"),
+            ("attempted", "Attempted"),
+            ("privileged_child_verified", "Privileged child verified"),
+            ("transition", "Privilege transition"),
+        ),
+        empty_message="No child workflow metadata available.",
+    )
+    privilege_contexts_table = _render_table(
+        privilege_contexts,
+        (
+            ("identifier", "Context ID"),
+            ("parent_context_id", "Parent context ID"),
+            ("uid", "UID"),
+            ("euid", "Effective UID"),
+            ("gid", "GID"),
+            ("egid", "Effective GID"),
+            ("verified", "Identity verified"),
+            ("verification_method", "Verification method"),
+        ),
+        empty_message="No privilege contexts recorded.",
+    )
 
     summary_items = (
         ("Observations", summary.observations),
@@ -500,6 +548,7 @@ def _render_html(
             ("attribute", "Attribute"),
             ("value", "Value"),
             ("validation", "Validation"),
+            ("source", "Source provenance (including privilege context)"),
             ("identifier", "Observation ID"),
         ),
         empty_message="No observations recorded.",
@@ -753,8 +802,20 @@ vulnerabilities. Missing data does not establish absence of risk.
 """ + facts_table + """
 </section>
 <section>
+<h2>Privilege Contexts</h2>
+ <p class="muted">Each context describes a process identity. A verified
+ identity or effective UID of zero does not establish a privilege transition.</p>
+ """ + privilege_contexts_table + """
+</section>
+<section>
+<h2>Authenticated Child Workflow</h2>
+ <p class="muted">Child evidence is distinct from parent evidence.
+ Workflow status is reported, not inferred from the execution profile.</p>
+ """ + child_workflow_table + """
+</section>
+<section>
 <h2>Collected Observations</h2>
-""" + observations_table + """
+ """ + observations_table + """
 </section>
 <section>
 <h2>Inspection Actions</h2>
