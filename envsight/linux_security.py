@@ -1,4 +1,3 @@
-
 """
 EnvSight — Linux Security Evidence Collectors.
 
@@ -315,6 +314,14 @@ def _record_file_metadata(
                 "group_writable": bool(mode & stat.S_IWGRP),
             }
         )
+
+        # Capture filesystem identity from the same metadata snapshot
+        # as ownership and permissions. Restrict this observation to
+        # reviewed executables; it is correlation evidence only.
+        if subject.startswith("executable:"):
+            values["filesystem_identity"] = (
+                f"{metadata.st_dev}:{metadata.st_ino}"
+            )
 
     elif stat.S_ISDIR(mode):
         values.update(
