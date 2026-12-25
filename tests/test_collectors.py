@@ -464,7 +464,13 @@ def test_permission_denied_is_handled(
         *args: Any,
         **kwargs: Any,
     ) -> int:
-        if os.fspath(file) == os.fspath(path):
+        # The secure reader opens the final component relative to
+        # its verified parent directory descriptor. Match that exact
+        # operation rather than the legacy absolute-path open.
+        if (
+            os.fspath(file) == path.name
+            and kwargs.get("dir_fd") is not None
+        ):
             raise PermissionError(
                 "Synthetic permission denial."
             )
