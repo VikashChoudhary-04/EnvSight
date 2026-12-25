@@ -1268,3 +1268,78 @@ def test_unapproved_nested_symlink_stays_blocked(
     )
     assert result.success is False
     assert result.content == b""
+
+# ---------------------------------------------------------------------
+# Process enumeration boundary regression tests
+# ---------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("visible_count", "expected_bounded"),
+    [
+        (255, False),
+        (256, False),
+        (257, True),
+        (300, True),
+    ],
+)
+def test_process_enumeration_limit_is_reported_only_when_exceeded(
+    isolated_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    visible_count: int,
+    expected_bounded: bool,
+) -> None:
+    """A full 256-process sample is not proof of omitted processes."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import envsight.linux_system as linux_system
+
+    # Reverse listing order verifies that selection remains sorted by PID.
+    entries = [
+        SimpleNamespace(name=str(pid))
+        for pid in range(visible_count, 0, -1)
+    ]
+    entries.extend(
+        (SimpleNamespace(name="self"), SimpleNamespace(name="net"))
+    )
+
+    @contextmanager
+    def fake_scandir(path: str):
+        assert path == "/proc"
+        yield iter(entries)
+
+    inspected: list[int] = []
+
+    def fake_read_text(
+        context: CollectionContext,
+        path: str,
+        *,
+        category: str,
+        limit: int = 16384,
+    ) -> str:
+        assert category == "processes"
+        assert limit == 256
+        assert path.startswith("/proc/") and path.endswith("/comm")
+        inspected.append(int(path.split("/")[2]))
+        return "synthetic-process\n"
+
+    # Avoid real /proc reads, while retaining the real limitation recorder.
+    monkeypatch.setattr(linux_system.os, "scandir", fake_scandir)
+    monkeypatch.setattr(linux_system, "_read_text", fake_read_text)
+    monkeypatch.setattr(linux_system, "_record", lambda *args, **kwargs: None)
+
+    context = make_context(root=isolated_workspace)
+    linux_system.ProcessCollector().collect(context)
+
+    assert inspected == list(range(1, min(visible_count, 256) + 1))
+    assert len(inspected) <= linux_system.MAX_PROCESSES
+
+    bounded = [
+        limitation
+        for limitation in context.limitations_snapshot()
+        if limitation.description == "Process enumeration bounded"
+    ]
+    assert bool(bounded) is expected_bounded
+    if expected_bounded:
+        assert len(bounded) == 1
+        assert "were excluded" in bounded[0].reason
