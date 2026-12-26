@@ -6,9 +6,9 @@ authenticate its post-exec connection using Linux kernel credentials.
 
 The existing launch_child() API remains non-elevating.
 
-An additional controlled handoff permits a separately authorized
-launcher to start an externally managed process and authenticate the
-resulting helper through a caller-supplied identity verifier.
+A controlled external handoff permits a separately authorized
+launcher to start a process and authenticate the resulting helper
+through a caller-supplied identity verifier.
 
 Security boundaries:
 
@@ -18,20 +18,25 @@ Security boundaries:
 - Executable paths and fixed arguments are validated.
 - No commands are constructed from discovery findings.
 - The ordinary launcher requires the exact Popen child PID.
-- External handoff requires an explicit, verified helper PID.
-- Kernel socket credentials must match that verified PID.
+- External handoff requires an explicitly verified helper PID.
+- Kernel socket credentials must match the verified PID.
 - The external verifier is responsible for effective-UID and
-  process-provenance checks before accepting the helper.
+  process-provenance checks before accepting a privileged helper.
 - A claimed identity message never proves effective root.
-- Failed launches terminate the owned process group.
+- Group-wide termination requires verified process-group ownership.
+- Unverified process groups must never receive group-wide signals.
+- Failed launches attempt to terminate and reap their direct child.
 - Socket and temporary-directory cleanup is mandatory.
 - Ownership transfers only after successful authentication.
 - A prepared endpoint cannot be reused after any launch attempt.
 - This transport API is not an authorization or execution grant.
 
-The future sudo executor must independently verify the exact
-authorized command, root identity, helper provenance, and session
-lifecycle before using the external handoff.
+Important limitation:
+
+Checking a PID and process-group ID is not a race-free process
+identity guarantee. A future privileged launcher must use stronger
+process identity and ownership evidence before permitting privileged
+execution or relying on process-group cleanup.
 """
 
 from __future__ import annotations
@@ -66,18 +71,12 @@ _CHILD_ENVIRONMENT = {
     "LC_ALL": "C",
 }
 
-# The process factory receives the exact prepared helper command.
-# It must return the subprocess whose isolated process group it owns.
+
 ProcessFactory = Callable[
     [tuple[str, ...]],
     subprocess.Popen[bytes],
 ]
 
-# The verifier receives the connected socket and launched process.
-# It must return the independently verified helper PID.
-#
-# The future privileged executor must verify effective UID zero,
-# helper ancestry, and the launch relationship before returning.
 PeerPidVerifier = Callable[
     [socket.socket, subprocess.Popen[bytes]],
     int,
@@ -103,9 +102,7 @@ class ChildLaunchConfig:
 
     The final socket argument is appended during preparation.
 
-    This configuration is not an authorization grant. Never populate
-    it from untrusted discovery output, environment variables, or
-    arbitrary CLI input.
+    This configuration is not an authorization grant.
     """
 
     executable: str
@@ -115,8 +112,10 @@ class ChildLaunchConfig:
     max_messages: int = 128
 
     def __post_init__(self) -> None:
+        """Reject malformed executable, arguments, and resource limits."""
+
         if (
-            not isinstance(self.executable, str)
+            type(self.executable) is not str
             or not self.executable.startswith("/")
             or "\x00" in self.executable
             or os.path.normpath(self.executable) != self.executable
@@ -128,7 +127,7 @@ class ChildLaunchConfig:
         if (
             type(self.arguments) is not tuple
             or any(
-                not isinstance(argument, str)
+                type(argument) is not str
                 or "\x00" in argument
                 for argument in self.arguments
             )
@@ -166,18 +165,142 @@ class ChildLaunchConfig:
             )
 
 
+def _is_verified_group_leader(
+    process: subprocess.Popen[bytes],
+) -> bool:
+    """Check whether a live subprocess leads its own process group.
+
+    This is a defensive ownership check, not a race-free process
+    identity attestation.
+
+    A process that has already exited cannot establish current
+    group ownership through this function.
+    """
+
+    if not isinstance(process, subprocess.Popen):
+        return False
+
+    if (
+        type(process.pid) is not int
+        or process.pid <= 1
+    ):
+        return False
+
+    try:
+        if process.poll() is not None:
+            return False
+
+        return os.getpgid(process.pid) == process.pid
+
+    except (OSError, ValueError):
+        return False
+
+
+def _stop_process_group(
+    process: subprocess.Popen[bytes],
+    *,
+    group_ownership_verified: bool = False,
+) -> None:
+    """Terminate and reap a launched process conservatively.
+
+    Group-wide termination is permitted only when the caller
+    previously established group leadership and a fresh check
+    still confirms the process is its own group leader.
+
+    Otherwise, terminate only the directly owned subprocess.
+
+    This avoids issuing a group-wide signal to an unrelated
+    process group when an external factory returns a process
+    without the required isolation.
+
+    Limitations:
+
+    - A Popen handle alone does not provide race-free PID identity.
+    - A group may contain descendants after its leader exits.
+    - Without stronger identity handles, this function cannot
+      guarantee termination of every descendant.
+    - The privileged execution path must remain disabled until
+      these lifecycle guarantees are independently reviewed.
+    """
+
+    if not isinstance(process, subprocess.Popen):
+        return
+
+    if (
+        type(process.pid) is not int
+        or process.pid <= 1
+    ):
+        return
+
+    group_signal_sent = False
+
+    # Never send a group-wide signal based solely on a PID.
+    # Both the prior ownership decision and a fresh check
+    # must authorize group termination.
+    if (
+        group_ownership_verified
+        and _is_verified_group_leader(process)
+    ):
+        try:
+            os.killpg(
+                process.pid,
+                signal.SIGKILL,
+            )
+
+            group_signal_sent = True
+
+        except ProcessLookupError:
+            pass
+
+        except OSError:
+            pass
+
+    # If group ownership is not verified, signal only the
+    # subprocess represented by the supplied Popen handle.
+    if not group_signal_sent:
+        try:
+            if process.poll() is None:
+                process.kill()
+
+        except ProcessLookupError:
+            pass
+
+        except OSError:
+            pass
+
+    # Reap the process-group leader or directly owned child.
+    try:
+        process.wait(timeout=2)
+
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+
+        except OSError:
+            pass
+
+        try:
+            process.wait(timeout=2)
+
+        except subprocess.TimeoutExpired:
+            pass
+
+    except OSError:
+        pass
+
+
 class LaunchedChild:
-    """Own an authenticated session and its launched process group.
+    """Own an authenticated session and launched process.
 
-    Ownership of the private session directory transfers from the
-    prepared endpoint only after successful peer authentication.
+    Ownership of the private session directory transfers only
+    after successful peer authentication.
 
-    The process attribute identifies the process-group leader.
-    For an external launch, it may be a sudo process rather than
-    the authenticated helper itself.
+    The process attribute identifies the launched process-group
+    leader. For external launches, that process may differ from
+    the authenticated helper.
 
-    Closing this object terminates the owned process group, closes
-    the authenticated socket, and removes the endpoint directory.
+    Closing this object releases the authenticated connection,
+    terminates the owned process, and removes session resources.
     """
 
     def __init__(
@@ -185,15 +308,20 @@ class LaunchedChild:
         process: subprocess.Popen[bytes],
         session: PrivilegedSession,
         directory: str,
+        *,
+        group_ownership_verified: bool = False,
     ) -> None:
         self._process = process
         self.session = session
         self._directory = directory
+        self._group_ownership_verified = (
+            group_ownership_verified
+        )
         self._closed = False
 
     @property
     def pid(self) -> int:
-        """Return the process-group leader PID."""
+        """Return the launched process-group leader PID."""
 
         return self._process.pid
 
@@ -217,7 +345,7 @@ class LaunchedChild:
         return self._closed
 
     def close(self) -> None:
-        """Release all owned resources, safely and idempotently."""
+        """Release owned resources safely and idempotently."""
 
         if self._closed:
             return
@@ -226,9 +354,16 @@ class LaunchedChild:
 
         try:
             self.session.close()
+
         finally:
             try:
-                _stop_process_group(self._process)
+                _stop_process_group(
+                    self._process,
+                    group_ownership_verified=(
+                        self._group_ownership_verified
+                    ),
+                )
+
             finally:
                 shutil.rmtree(
                     self._directory,
@@ -236,6 +371,8 @@ class LaunchedChild:
                 )
 
     def __enter__(self) -> "LaunchedChild":
+        """Enter the authenticated session context."""
+
         if self._closed:
             raise ChildLaunchError(
                 "Child session is already closed."
@@ -249,70 +386,27 @@ class LaunchedChild:
         exc: object,
         tb: object,
     ) -> None:
+        """Close the authenticated session on context exit."""
+
         self.close()
-
-
-def _stop_process_group(
-    process: subprocess.Popen[bytes],
-) -> None:
-    """Terminate an isolated process group and reap its leader.
-
-    Every process supplied to this launcher must have been started
-    with start_new_session=True, making its PID the process-group ID.
-
-    An external launcher must not return an unrelated process.
-    This function cannot independently prove group ownership.
-
-    Cleanup attempts to terminate the group even when the original
-    leader has already exited.
-    """
-
-    try:
-        os.killpg(
-            process.pid,
-            signal.SIGKILL,
-        )
-    except ProcessLookupError:
-        pass
-    except OSError:
-        if process.poll() is None:
-            try:
-                process.kill()
-            except OSError:
-                pass
-
-    try:
-        process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        try:
-            process.kill()
-        except OSError:
-            pass
-
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
 
 
 class PreparedChildSession:
     """Own a private, single-use child-session endpoint.
 
-    Preparation creates and binds a socket without launching a process.
+    Preparation creates and binds a socket without launching
+    any process.
 
-    exact_command exposes the complete helper argv so an external
-    authorization component can inspect it before execution.
+    exact_command exposes the complete helper argv before
+    execution.
 
-    launch() retains the original non-elevating behavior.
+    launch() retains the existing non-elevating behavior.
 
-    launch_with_verified_process() supports an external launcher but
-    requires a verifier to establish the exact helper PID.
+    launch_with_verified_process() supports an external process
+    factory and independently supplied peer PID verifier.
 
-    Both launch paths consume the prepared endpoint on the first
-    attempt, regardless of success or failure.
-
-    The preparation deadline limits how long an unused endpoint
-    remains available.
+    Both launch paths consume the endpoint on their first
+    actual launch attempt, regardless of success or failure.
     """
 
     def __init__(
@@ -387,7 +481,7 @@ class PreparedChildSession:
 
     @property
     def state(self) -> PreparedSessionState:
-        """Return the current preparation lifecycle state."""
+        """Return the preparation lifecycle state."""
 
         return self._state
 
@@ -407,7 +501,7 @@ class PreparedChildSession:
 
     @property
     def exact_command(self) -> tuple[str, ...]:
-        """Return the final helper argv without executing it."""
+        """Return the exact final helper argv without executing it."""
 
         return (
             self._config.executable,
@@ -418,7 +512,7 @@ class PreparedChildSession:
 
     @property
     def closed(self) -> bool:
-        """Whether the endpoint has been consumed or closed."""
+        """Whether the prepared endpoint is consumed or closed."""
 
         return self._state in (
             PreparedSessionState.TRANSFERRED,
@@ -426,7 +520,7 @@ class PreparedChildSession:
         )
 
     def _startup_deadline(self) -> float:
-        """Validate the prepared endpoint and its remaining lifetime."""
+        """Validate endpoint state and remaining startup lifetime."""
 
         if self._state != PreparedSessionState.PREPARED:
             raise ChildLaunchError(
@@ -439,6 +533,7 @@ class PreparedChildSession:
             or self._prepared_at is None
         ):
             self.close()
+
             raise ChildLaunchError(
                 "Prepared endpoint is incomplete."
             )
@@ -450,6 +545,7 @@ class PreparedChildSession:
 
         if time.monotonic() >= deadline:
             self.close()
+
             raise ChildLaunchError(
                 "Prepared endpoint expired before launch."
             )
@@ -461,20 +557,17 @@ class PreparedChildSession:
         process_factory: ProcessFactory,
         peer_pid_verifier: PeerPidVerifier,
     ) -> LaunchedChild:
-        """Consume the endpoint through one authenticated launch.
+        """Consume the endpoint through authenticated process handoff.
 
         The process factory receives the exact prepared helper argv.
 
-        The verifier receives the connected socket and process-group
-        leader and must return the independently verified helper PID.
+        The peer verifier receives the connected socket and the
+        launched process. It must independently establish the
+        helper PID and any additional required identity evidence.
 
-        The verifier must reject inconsistent credentials, identity,
-        effective UID, or provenance before returning for a
-        privileged launch.
-
-        This transport function cannot establish whether the
-        external process factory used the inspected sudo command.
-        That responsibility remains with the authorized executor.
+        The transport cannot prove that an external factory used
+        an authorized sudo command. That remains the executor's
+        responsibility.
         """
 
         deadline = self._startup_deadline()
@@ -485,7 +578,9 @@ class PreparedChildSession:
         process: subprocess.Popen[bytes] | None = None
         connection: socket.socket | None = None
         session: PrivilegedSession | None = None
+
         transferred = False
+        group_ownership_verified = False
 
         try:
             process = process_factory(command)
@@ -503,13 +598,16 @@ class PreparedChildSession:
                     "Launched process has an invalid PID."
                 )
 
-            # An external launcher must return the isolated
-            # process-group leader it created. Reject a process
-            # whose group is visibly different before proceeding.
-            if os.getpgid(process.pid) != process.pid:
+            # The process must lead its own isolated group.
+            # Reject a factory that returns a process running
+            # inside the caller's process group.
+            if not _is_verified_group_leader(process):
                 raise ChildLaunchError(
-                    "Launched process is not its process-group leader."
+                    "Launched process is not a verified "
+                    "process-group leader."
                 )
+
+            group_ownership_verified = True
 
             while True:
                 remaining = deadline - time.monotonic()
@@ -536,11 +634,12 @@ class PreparedChildSession:
                 try:
                     connection, _ = self._listener.accept()
                     break
+
                 except socket.timeout:
                     continue
 
-            # Verify the kernel credentials before allowing the
-            # external verifier to inspect process identity.
+            # Inspect kernel-reported socket credentials before
+            # invoking the external identity verifier.
             peer = inspect_linux_peer(connection)
 
             expected_pid = peer_pid_verifier(
@@ -575,7 +674,8 @@ class PreparedChildSession:
 
             if verified_peer != peer:
                 raise SessionIdentityError(
-                    "Socket peer identity changed during authentication."
+                    "Socket peer identity changed "
+                    "during authentication."
                 )
 
             # The authenticated session now owns the connection.
@@ -590,6 +690,9 @@ class PreparedChildSession:
                 process,
                 session,
                 self._directory,
+                group_ownership_verified=(
+                    group_ownership_verified
+                ),
             )
 
             transferred = True
@@ -619,7 +722,12 @@ class PreparedChildSession:
                     session.close()
 
                 if process is not None:
-                    _stop_process_group(process)
+                    _stop_process_group(
+                        process,
+                        group_ownership_verified=(
+                            group_ownership_verified
+                        ),
+                    )
 
                 if self._directory is not None:
                     shutil.rmtree(
@@ -638,7 +746,7 @@ class PreparedChildSession:
     def launch(self) -> LaunchedChild:
         """Launch the ordinary non-elevating helper.
 
-        Preserve exact PID authentication for the direct child.
+        The direct child's kernel PID must match the Popen PID.
         No sudo invocation or privilege transition occurs.
         """
 
@@ -682,24 +790,16 @@ class PreparedChildSession:
     ) -> LaunchedChild:
         """Launch through a separately reviewed process integration.
 
-        The process factory must:
+        The process factory must use an exact approved command,
+        start an isolated process session, and return its actual
+        process-group leader.
 
-        - Use only a previously inspected exact command.
-        - Start a new isolated process session.
-        - Return the actual process-group leader.
-        - Never use a shell or interactive password prompt.
+        The peer verifier must authenticate the actual helper PID,
+        effective UID, and provenance when used for privileged
+        execution.
 
-        The peer verifier must:
-
-        - Authenticate Linux socket peer credentials.
-        - Verify the actual helper PID independently.
-        - Establish required effective-UID and process provenance.
-        - Reject ambiguous or mismatched identities.
-
-        This method does not authorize sudo, establish root, or
-        attest that the supplied callbacks implement these rules.
-
-        Only a trusted, reviewed executor should call this API.
+        This method does not authorize sudo or attest that its
+        callbacks implement those security requirements.
         """
 
         if not callable(process_factory):
@@ -736,6 +836,7 @@ class PreparedChildSession:
         if self._listener is not None:
             try:
                 self._listener.close()
+
             finally:
                 self._listener = None
 
@@ -749,6 +850,8 @@ class PreparedChildSession:
         self._endpoint = None
 
     def __enter__(self) -> "PreparedChildSession":
+        """Enter an unused prepared session."""
+
         if self._state != PreparedSessionState.PREPARED:
             raise ChildLaunchError(
                 "Prepared endpoint is not available."
@@ -762,6 +865,8 @@ class PreparedChildSession:
         exc: object,
         tb: object,
     ) -> None:
+        """Close an unused endpoint when its context exits."""
+
         self.close()
 
 
@@ -772,8 +877,8 @@ def prepare_child_session(
 
     The caller must close the preparation if it does not launch.
 
-    This function does not check sudo policy, grant authorization,
-    or perform a privilege transition.
+    This function does not check sudo policy or grant permission
+    to perform a privilege transition.
     """
 
     return PreparedChildSession(config)
@@ -782,12 +887,12 @@ def prepare_child_session(
 def launch_child(
     config: ChildLaunchConfig,
 ) -> LaunchedChild:
-    """Launch a fixed non-elevating helper through a prepared endpoint.
+    """Launch a fixed, non-elevating helper.
 
     Preserve the existing public API.
 
-    The helper must accept --envsight-session-socket PATH as its
-    final two arguments and connect after exec.
+    The helper must accept --envsight-session-socket PATH as
+    its final two arguments and connect after exec.
 
     The returned peer identity does not attest effective UID.
     """
