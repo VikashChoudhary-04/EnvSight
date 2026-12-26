@@ -1,27 +1,31 @@
+"""EnvSight — exact-command and target-user sudo permission verification.
 
-"""EnvSight — exact-command sudo permission verification.
-
-Check whether sudo permits a specific, pre-reviewed command.
+Check whether sudo policy permits a specific, pre-reviewed command
+under the explicitly registered target identity.
 
 Security boundaries:
 
-- Operator authorization must already cover the built-in sudo method.
-- Only the trusted registered sudo transition method is accepted.
-- Sudo executable trust is checked immediately before inspection.
-- The target executable must pass trusted filesystem checks.
-- The target command is an immutable executable-and-arguments tuple.
-- The sudo policy query uses "-n -l --" and never runs the target.
-- No shell, interactive authentication, or password input is used.
-- Real subprocess output is bounded during streaming capture.
-- Timeouts, overflow, and ambiguous results fail closed.
-- A successful exact-command check is not proof of root access.
-- The result is not a transferable privilege-execution token.
+- Operator authorization must cover the trusted built-in sudo method.
+- The method must be an exact, enabled registry definition.
+- The method must explicitly target UID zero.
+- The sudo query explicitly selects the root target user.
+- The target executable must satisfy trusted filesystem checks.
+- The complete command is an immutable executable-and-arguments tuple.
+- Dynamic arguments, including session socket paths, must be finalized
+  before the policy query.
+- No target command is executed by this module.
+- No shell, password input, or interactive authentication is used.
+- Subprocess output is bounded by the existing streaming capture.
+- Timeouts, overflow, and ambiguous outcomes fail closed.
+- Process groups are cleaned up when necessary.
+- A successful sudo query does not prove root execution.
+- A permission result is not a transferable execution token.
 
-The caller must supply the final command that would actually execute.
-For dynamically constructed child-launcher commands, this includes
-the final session-socket path.
+The intended future execution command must use the same target user,
+target executable, and exact target arguments.
 
-This module does not execute privileged commands or launch sessions.
+This module performs inspection only. It does not elevate privileges,
+launch a child session, or establish effective UID.
 """
 
 from __future__ import annotations
@@ -52,8 +56,23 @@ from .transition_prerequisites import (
 )
 
 
+TRUSTED_SUDO_METHOD_ID = "transition.sudo.root"
+ROOT_TARGET_UID = 0
+ROOT_TARGET_USER = "root"
+
+# The target user is fixed by trusted application code.
+# It is never selected from discovery evidence or arbitrary CLI input.
+SUDO_QUERY_ARGUMENTS = (
+    "-n",
+    "-l",
+    "-u",
+    ROOT_TARGET_USER,
+    "--",
+)
+
+
 class SudoCommandPermissionState(str, Enum):
-    """Outcome of a noninteractive exact-command sudo query."""
+    """Outcome of a noninteractive exact-command sudo policy query."""
 
     PERMITTED = "permitted"
     BLOCKED = "blocked"
@@ -63,13 +82,15 @@ class SudoCommandPermissionState(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class ExactSudoCommand:
-    """An immutable final command intended for sudo execution.
+    """An immutable, final command intended for sudo execution.
 
-    The executable and arguments must match the eventual execution
-    exactly. This value is not an authorization grant.
+    The executable and arguments must match the eventual target command
+    exactly, including any dynamically generated session endpoint.
 
-    Construct this object only from a pre-reviewed command definition.
-    Never populate it from discovery output or arbitrary CLI input.
+    This object is not an authorization grant.
+
+    Construct it only from a pre-reviewed command definition.
+    Never populate it from arbitrary user input or discovery findings.
     """
 
     executable: str
@@ -100,20 +121,20 @@ class ExactSudoCommand:
 
     @property
     def argv(self) -> tuple[str, ...]:
-        """Return the exact command vector without sudo arguments."""
+        """Return the exact target executable and arguments."""
 
         return (self.executable, *self.arguments)
 
 
 @dataclass(frozen=True, slots=True)
 class SudoCommandPermissionResult:
-    """Result of checking a single exact command against sudo policy.
+    """An observation about one exact sudo command and target identity.
 
-    A PERMITTED result means only that the sudo policy query succeeded
-    for the supplied command at the time of inspection.
+    PERMITTED means the policy query succeeded at inspection time.
 
-    It does not prove that a subsequent sudo invocation will succeed,
-    that its environment will be identical, or that its child is root.
+    It does not prove that a later invocation will succeed, that the
+    filesystem or policy will remain unchanged, or that any process
+    acquired effective UID zero.
     """
 
     method_id: str
@@ -122,30 +143,40 @@ class SudoCommandPermissionResult:
     reason: str
     sudo_executable: str | None = None
     return_code: int | None = None
+    target_uid: int = ROOT_TARGET_UID
+    target_user: str = ROOT_TARGET_USER
 
     @property
     def permitted(self) -> bool:
-        """Whether the exact-command policy query succeeded."""
+        """Whether sudo accepted the inspected command and target."""
 
         return self.state == SudoCommandPermissionState.PERMITTED
 
     @property
     def root_transition_verified(self) -> bool:
-        """A sudo permission query never verifies root identity."""
+        """A sudo policy query never establishes effective root."""
+
+        return False
+
+    @property
+    def target_identity_verified(self) -> bool:
+        """A requested target identity is not an executed identity."""
 
         return False
 
 
 def _trusted_target_executable(path: str) -> bool:
-    """Validate every component of the target executable path.
+    """Inspect every component of the target executable path.
 
-    Every directory and the executable itself must be root-owned,
-    non-writable by group or others, and free of symbolic links.
+    The root directory, intermediate directories, and final executable
+    must be root-owned and not writable by group or others.
 
-    The final component must be an executable regular file.
+    Symbolic links are rejected. The final component must be an
+    executable regular file.
 
-    This is a conservative preflight, not an atomic defense against
-    privileged filesystem replacement between checking and execution.
+    This is a filesystem snapshot, not an atomic execution guarantee.
+    The future launcher must repeat relevant checks immediately before
+    execution.
     """
 
     if (
@@ -170,15 +201,24 @@ def _trusted_target_executable(path: str) -> bool:
     current = "/"
 
     try:
+        root_metadata = os.lstat(current)
+
+        if (
+            not stat.S_ISDIR(root_metadata.st_mode)
+            or root_metadata.st_uid != 0
+            or root_metadata.st_mode
+            & (stat.S_IWGRP | stat.S_IWOTH)
+        ):
+            return False
+
         for index, component in enumerate(components):
             current = os.path.join(current, component)
             metadata = os.lstat(current)
 
             if (
                 metadata.st_uid != 0
-                or metadata.st_mode & (
-                    stat.S_IWGRP | stat.S_IWOTH
-                )
+                or metadata.st_mode
+                & (stat.S_IWGRP | stat.S_IWOTH)
             ):
                 return False
 
@@ -199,12 +239,12 @@ def _trusted_target_executable(path: str) -> bool:
 
 
 class SudoCommandPermissionVerifier:
-    """Check sudo policy for a single final, pre-reviewed command.
+    """Inspect sudo policy for one final command targeting root.
 
-    Operator scope and operating-system permission are evaluated
-    independently. Both must succeed before PERMITTED is returned.
+    Operator authorization and operating-system permission are separate
+    checks. Both must succeed before PERMITTED is returned.
 
-    The result does not authorize execution on its own.
+    The verifier never executes the target command.
     """
 
     def __init__(
@@ -252,18 +292,16 @@ class SudoCommandPermissionVerifier:
         method: TransitionMethod,
         command: ExactSudoCommand,
     ) -> SudoCommandPermissionResult:
-        """Check the exact command without executing it.
+        """Inspect the final command for the explicitly selected root user.
 
-        The method must match the trusted registry and be explicitly
-        authorized for Extended assess-privesc.
+        The fixed sudo query is:
 
-        The target executable must satisfy trusted filesystem checks.
+            sudo -n -l -u root -- EXECUTABLE [ARGUMENTS...]
 
-        Sudo receives the fixed query arguments:
+        The method must be the trusted, enabled root transition and
+        must be covered by the operator's declared authorization.
 
-            sudo -n -l -- TARGET_EXECUTABLE [TARGET_ARGUMENTS...]
-
-        No privileged target command is executed by this inspection.
+        No target command is executed during this check.
         """
 
         if not isinstance(method, TransitionMethod):
@@ -283,7 +321,7 @@ class SudoCommandPermissionVerifier:
             sudo_executable: str | None = None,
             return_code: int | None = None,
         ) -> SudoCommandPermissionResult:
-            """Build a result bound to this method and exact command."""
+            """Create a result bound to the inspected command and root."""
 
             return SudoCommandPermissionResult(
                 method_id=method.identifier,
@@ -292,6 +330,8 @@ class SudoCommandPermissionVerifier:
                 reason=reason,
                 sudo_executable=sudo_executable,
                 return_code=return_code,
+                target_uid=ROOT_TARGET_UID,
+                target_user=ROOT_TARGET_USER,
             )
 
         registered = self._registry.get(method.identifier)
@@ -300,11 +340,25 @@ class SudoCommandPermissionVerifier:
             registered is None
             or registered != method
             or not method.enabled
-            or method.identifier != "transition.sudo.root"
+            or method.identifier != TRUSTED_SUDO_METHOD_ID
         ):
             return result(
                 SudoCommandPermissionState.BLOCKED,
                 "Method is not the enabled trusted sudo definition.",
+            )
+
+        # A method's requested identity must be checked independently
+        # of the operator's authorization and the sudo policy result.
+        #
+        # Reject modified or future methods that do not explicitly
+        # identify UID zero as the intended transition target.
+        if (
+            type(method.target_uid) is not int
+            or method.target_uid != ROOT_TARGET_UID
+        ):
+            return result(
+                SudoCommandPermissionState.BLOCKED,
+                "The trusted sudo transition must target UID zero.",
             )
 
         scope = self._authorization.verify_scope(method)
@@ -329,9 +383,7 @@ class SudoCommandPermissionVerifier:
                 reason,
             )
 
-        trusted, reason = _inspect_executable(
-            sudo_executable
-        )
+        trusted, reason = _inspect_executable(sudo_executable)
 
         if not trusted:
             return result(
@@ -344,18 +396,17 @@ class SudoCommandPermissionVerifier:
         cleanup_required = False
 
         try:
-            # -n: noninteractive.
-            # -l: list/check sudo policy for this command.
-            # --: end sudo option parsing.
+            # -n prevents interactive authentication.
+            # -l requests a sudo policy check, not execution.
+            # -u root explicitly selects the intended target user.
+            # -- terminates sudo option parsing.
             #
-            # The target executable and arguments are passed directly
-            # as separate argv elements. No shell is involved.
+            # Preserve the exact executable and argument boundaries.
+            # Do not interpolate a shell command string.
             process = subprocess.Popen(
                 (
                     sudo_executable,
-                    "-n",
-                    "-l",
-                    "--",
+                    *SUDO_QUERY_ARGUMENTS,
                     *command.argv,
                 ),
                 stdin=subprocess.DEVNULL,
@@ -372,8 +423,6 @@ class SudoCommandPermissionVerifier:
                 },
             )
 
-            # This module intentionally has no mock communicate()
-            # fallback. A real subprocess must provide real pipes.
             if (
                 process.stdout is None
                 or process.stderr is None
@@ -406,15 +455,15 @@ class SudoCommandPermissionVerifier:
                     sudo_executable=sudo_executable,
                 )
 
-            # Even if the sudo policy query succeeds, the result is
-            # only an OS-policy observation. No elevated identity
-            # has been established.
+            # A policy-query success is not evidence that the eventual
+            # command executed, or that its effective UID became zero.
             if process.returncode == 0:
                 return result(
                     SudoCommandPermissionState.PERMITTED,
                     (
-                        "Sudo accepted the exact-command policy query. "
-                        "Execution and elevated identity remain unverified."
+                        "Sudo accepted the exact-command policy query "
+                        "for the root target. Execution and effective "
+                        "identity remain unverified."
                     ),
                     sudo_executable=sudo_executable,
                     return_code=0,
@@ -423,8 +472,8 @@ class SudoCommandPermissionVerifier:
             return result(
                 SudoCommandPermissionState.INCONCLUSIVE,
                 (
-                    "Sudo did not approve the exact-command query. "
-                    "The reason cannot be established reliably."
+                    "Sudo did not approve the exact-command root-target "
+                    "query. The reason cannot be established reliably."
                 ),
                 sudo_executable=sudo_executable,
                 return_code=process.returncode,
