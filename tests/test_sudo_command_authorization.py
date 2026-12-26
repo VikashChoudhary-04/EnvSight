@@ -1,4 +1,3 @@
-
 """Regression tests for EnvSight's exact-command sudo authorization.
 
 No test invokes the real sudo executable or attempts privilege escalation.
@@ -9,16 +8,17 @@ Coverage includes:
 - Constructor and resource-limit validation.
 - Trusted transition-method enforcement.
 - Explicit operator authorization requirements.
+- Root target UID enforcement.
 - Trusted target executable enforcement.
 - Missing and untrusted sudo executables.
-- Exact sudo command-vector construction.
+- Exact root-target sudo command-vector construction.
 - Noninteractive, shell-free subprocess configuration.
 - Successful policy checks without claiming verified root.
 - Nonzero sudo exits and inconclusive results.
 - Streaming capture timeouts and output overflow.
 - Process-launch and capture failures.
 - Process-group cleanup and pipe closure.
-- Binding results to the exact inspected command.
+- Binding results to the exact inspected command and root target.
 - Rejection of arbitrary command substitution.
 
 All sudo-related subprocess launches are mocked. The tests do not
@@ -37,6 +37,9 @@ from envsight.models import OperationalProfile
 from envsight.policy import Authorization, InspectionPolicy
 from envsight.sudo_command_authorization import (
     ExactSudoCommand,
+    ROOT_TARGET_UID,
+    ROOT_TARGET_USER,
+    SUDO_QUERY_ARGUMENTS,
     SudoCommandPermissionResult,
     SudoCommandPermissionState,
     SudoCommandPermissionVerifier,
@@ -59,6 +62,7 @@ def sudo_method():
     method = build_default_transition_registry().get(METHOD_ID)
 
     assert method is not None
+    assert method.target_uid == ROOT_TARGET_UID
     return method
 
 
@@ -280,6 +284,20 @@ def test_exact_command_is_immutable(exact_command):
         exact_command.arguments = ("-a",)
 
 
+def test_root_target_constants_are_explicit():
+    """The supported sudo target is root, not an implicit default."""
+
+    assert ROOT_TARGET_UID == 0
+    assert ROOT_TARGET_USER == "root"
+    assert SUDO_QUERY_ARGUMENTS == (
+        "-n",
+        "-l",
+        "-u",
+        "root",
+        "--",
+    )
+
+
 def test_constructor_accepts_valid_limits(authorized_policy):
     """Accept supported inspection resource limits."""
 
@@ -383,7 +401,10 @@ def test_result_never_claims_verified_root(exact_command):
     )
 
     assert result.permitted is True
+    assert result.target_uid == 0
+    assert result.target_user == "root"
     assert result.root_transition_verified is False
+    assert result.target_identity_verified is False
 
 
 def test_unregistered_method_is_blocked(
@@ -436,6 +457,34 @@ def test_modified_registered_method_is_blocked(
         )
 
     assert result.state == SudoCommandPermissionState.BLOCKED
+    popen.assert_not_called()
+
+
+def test_modified_target_uid_is_blocked(
+    authorized_policy,
+    sudo_method,
+    exact_command,
+):
+    """A modified target UID must never reach sudo inspection."""
+
+    verifier = SudoCommandPermissionVerifier(authorized_policy)
+
+    modified_method = replace(
+        sudo_method,
+        target_uid=1000,
+    )
+
+    with patch(
+        "envsight.sudo_command_authorization.subprocess.Popen",
+    ) as popen:
+        result = verifier.inspect(
+            modified_method,
+            exact_command,
+        )
+
+    assert result.state == SudoCommandPermissionState.BLOCKED
+    assert result.permitted is False
+    assert result.root_transition_verified is False
     popen.assert_not_called()
 
 
@@ -582,7 +631,7 @@ def test_successful_query_uses_exact_command(
     sudo_method,
     trusted_executables,
 ):
-    """Inspect the complete command without executing the target."""
+    """Inspect the complete command with explicit root target."""
 
     command = ExactSudoCommand(
         executable=TARGET_PATH,
@@ -606,6 +655,9 @@ def test_successful_query_uses_exact_command(
     assert result.state == SudoCommandPermissionState.PERMITTED
     assert result.permitted is True
     assert result.root_transition_verified is False
+    assert result.target_identity_verified is False
+    assert result.target_uid == ROOT_TARGET_UID
+    assert result.target_user == ROOT_TARGET_USER
     assert result.command is command
     assert result.method_id == METHOD_ID
     assert result.return_code == 0
@@ -619,6 +671,8 @@ def test_successful_query_uses_exact_command(
         SUDO_PATH,
         "-n",
         "-l",
+        "-u",
+        "root",
         "--",
         TARGET_PATH,
         "--",
@@ -651,6 +705,47 @@ def test_successful_query_uses_exact_command(
     process.stderr.close.assert_called_once()
 
 
+def test_dynamic_session_socket_is_preserved_exactly(
+    authorized_policy,
+    sudo_method,
+    trusted_executables,
+):
+    """The final session endpoint must appear in the inspected argv."""
+
+    endpoint = "/tmp/envsight-session-example/peer.sock"
+
+    command = ExactSudoCommand(
+        executable=TARGET_PATH,
+        arguments=(
+            "--envsight-session-socket",
+            endpoint,
+        ),
+    )
+
+    verifier = SudoCommandPermissionVerifier(authorized_policy)
+
+    result, popen, _, _, _ = inspect_with_mock_subprocess(
+        verifier,
+        sudo_method,
+        command,
+    )
+
+    assert result.permitted is True
+    assert result.command is command
+
+    assert popen.call_args.args[0] == (
+        SUDO_PATH,
+        "-n",
+        "-l",
+        "-u",
+        "root",
+        "--",
+        TARGET_PATH,
+        "--envsight-session-socket",
+        endpoint,
+    )
+
+
 def test_nonzero_sudo_exit_is_inconclusive(
     authorized_policy,
     sudo_method,
@@ -677,6 +772,7 @@ def test_nonzero_sudo_exit_is_inconclusive(
     assert result.permitted is False
     assert result.return_code == 1
     assert result.root_transition_verified is False
+    assert result.target_identity_verified is False
 
 
 def test_timeout_is_inconclusive_and_cleans_up(
@@ -858,6 +954,8 @@ def test_result_is_bound_to_inspected_command(
     assert result.permitted is True
     assert result.command == first_command
     assert result.command != second_command
+    assert result.target_uid == 0
+    assert result.target_user == "root"
     assert result.root_transition_verified is False
 
 
@@ -876,7 +974,10 @@ def test_permission_result_is_not_execution_authorization(
     )
 
     assert result.permitted is True
+    assert result.target_uid == ROOT_TARGET_UID
+    assert result.target_user == ROOT_TARGET_USER
     assert result.root_transition_verified is False
+    assert result.target_identity_verified is False
 
     # The result contains no child process, session, or UID evidence.
     assert not hasattr(result, "process")
