@@ -1,31 +1,37 @@
 """EnvSight — bounded Linux child-session launcher.
 
-Prepare a private Unix-domain socket before constructing the final child
-command, then launch a fixed helper without a shell and authenticate its
-post-exec connection using Linux kernel peer credentials.
+Prepare a private Unix-domain socket before constructing the final
+child command, then launch a fixed helper without a shell and
+authenticate its post-exec connection using Linux kernel credentials.
 
-The existing launch_child() API remains a non-elevating convenience wrapper.
+The existing launch_child() API remains non-elevating.
+
+An additional controlled handoff permits a separately authorized
+launcher to start an externally managed process and authenticate the
+resulting helper through a caller-supplied identity verifier.
 
 Security boundaries:
 
-- This module does not authorize privilege transitions or invoke sudo.
-- A prepared endpoint is single-use and has a bounded startup deadline.
-- The complete helper argv is available before any process is launched.
+- This module never authorizes privilege transitions or invokes sudo.
+- Prepared endpoints are single-use and have bounded startup deadlines.
+- The complete helper argv is available before launching any process.
 - Executable paths and fixed arguments are validated.
-- No command is constructed from discovery findings.
-- No shell, password prompt, or interactive authentication is used.
-- The launched child must connect from its exact expected PID.
+- No commands are constructed from discovery findings.
+- The ordinary launcher requires the exact Popen child PID.
+- External handoff requires an explicit, verified helper PID.
+- Kernel socket credentials must match that verified PID.
+- The external verifier is responsible for effective-UID and
+  process-provenance checks before accepting the helper.
 - A claimed identity message never proves effective root.
-- Failed launches terminate the child process group.
+- Failed launches terminate the owned process group.
 - Socket and temporary-directory cleanup is mandatory.
-- A prepared endpoint cannot be launched again after an attempt.
-- Privileged execution requires a separate, reviewed integration.
+- Ownership transfers only after successful authentication.
+- A prepared endpoint cannot be reused after any launch attempt.
+- This transport API is not an authorization or execution grant.
 
-The future sudo integration must inspect the exact final command after
-endpoint preparation and before launching it. It must independently verify
-the effective identity and provenance of the resulting child.
-
-This module provides transport and process lifecycle management only.
+The future sudo executor must independently verify the exact
+authorized command, root identity, helper provenance, and session
+lifecycle before using the external handoff.
 """
 
 from __future__ import annotations
@@ -40,12 +46,14 @@ import subprocess
 import tempfile
 import time
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
 from .privileged_session import (
     PrivilegedSession,
     SessionIdentityError,
+    inspect_linux_peer,
 )
 
 
@@ -58,9 +66,26 @@ _CHILD_ENVIRONMENT = {
     "LC_ALL": "C",
 }
 
+# The process factory receives the exact prepared helper command.
+# It must return the subprocess whose isolated process group it owns.
+ProcessFactory = Callable[
+    [tuple[str, ...]],
+    subprocess.Popen[bytes],
+]
+
+# The verifier receives the connected socket and launched process.
+# It must return the independently verified helper PID.
+#
+# The future privileged executor must verify effective UID zero,
+# helper ancestry, and the launch relationship before returning.
+PeerPidVerifier = Callable[
+    [socket.socket, subprocess.Popen[bytes]],
+    int,
+]
+
 
 class ChildLaunchError(Exception):
-    """The child could not be started or authenticated safely."""
+    """A child could not be started or authenticated safely."""
 
 
 class PreparedSessionState(str, Enum):
@@ -78,9 +103,9 @@ class ChildLaunchConfig:
 
     The final socket argument is appended during preparation.
 
-    This configuration is not an authorization grant. Never populate it
-    from untrusted discovery output, environment variables, or arbitrary
-    CLI input.
+    This configuration is not an authorization grant. Never populate
+    it from untrusted discovery output, environment variables, or
+    arbitrary CLI input.
     """
 
     executable: str
@@ -142,13 +167,17 @@ class ChildLaunchConfig:
 
 
 class LaunchedChild:
-    """Own a verified peer session and its child process group.
+    """Own an authenticated session and its launched process group.
 
     Ownership of the private session directory transfers from the
     prepared endpoint only after successful peer authentication.
 
-    Closing this object terminates the isolated process group,
-    closes the authenticated socket, and removes the endpoint.
+    The process attribute identifies the process-group leader.
+    For an external launch, it may be a sudo process rather than
+    the authenticated helper itself.
+
+    Closing this object terminates the owned process group, closes
+    the authenticated socket, and removes the endpoint directory.
     """
 
     def __init__(
@@ -164,9 +193,22 @@ class LaunchedChild:
 
     @property
     def pid(self) -> int:
-        """Return the launched process identifier."""
+        """Return the process-group leader PID."""
 
         return self._process.pid
+
+    @property
+    def peer_pid(self) -> int:
+        """Return the authenticated socket peer PID."""
+
+        peer = self.session.peer_identity
+
+        if peer is None:
+            raise ChildLaunchError(
+                "No authenticated helper identity is available."
+            )
+
+        return peer.pid
 
     @property
     def closed(self) -> bool:
@@ -213,13 +255,16 @@ class LaunchedChild:
 def _stop_process_group(
     process: subprocess.Popen[bytes],
 ) -> None:
-    """Terminate the isolated process group and reap its leader.
+    """Terminate an isolated process group and reap its leader.
 
-    The process is always started with start_new_session=True.
+    Every process supplied to this launcher must have been started
+    with start_new_session=True, making its PID the process-group ID.
 
-    Cleanup attempts to terminate the group even if its original
-    leader has already exited, so surviving descendants are not
-    silently left running.
+    An external launcher must not return an unrelated process.
+    This function cannot independently prove group ownership.
+
+    Cleanup attempts to terminate the group even when the original
+    leader has already exited.
     """
 
     try:
@@ -253,21 +298,21 @@ def _stop_process_group(
 class PreparedChildSession:
     """Own a private, single-use child-session endpoint.
 
-    Preparation creates and binds the socket but does not start a
-    process.
+    Preparation creates and binds a socket without launching a process.
 
-    The final command is exposed through exact_command, allowing a
-    separate authorization component to inspect its complete argv.
+    exact_command exposes the complete helper argv so an external
+    authorization component can inspect it before execution.
 
-    launch() starts only the configured non-elevating helper. It is
-    not a general-purpose sudo launcher.
+    launch() retains the original non-elevating behavior.
 
-    A launch attempt consumes the prepared endpoint regardless of
-    success or failure. A successful launch transfers directory and
-    socket-session ownership to LaunchedChild.
+    launch_with_verified_process() supports an external launcher but
+    requires a verifier to establish the exact helper PID.
 
-    The preparation deadline also limits how long an endpoint can
-    remain unused before launch.
+    Both launch paths consume the prepared endpoint on the first
+    attempt, regardless of success or failure.
+
+    The preparation deadline limits how long an unused endpoint
+    remains available.
     """
 
     def __init__(
@@ -301,8 +346,6 @@ class PreparedChildSession:
                 _SESSION_SOCKET_NAME,
             )
 
-            # Linux AF_UNIX pathname addresses have a small fixed
-            # maximum size. Reject an unusable endpoint early.
             if len(os.fsencode(endpoint)) > 107:
                 raise ChildLaunchError(
                     "Session socket path exceeds the supported limit."
@@ -350,7 +393,7 @@ class PreparedChildSession:
 
     @property
     def endpoint(self) -> str:
-        """Return the prepared socket path while it is available."""
+        """Return the prepared socket path while available."""
 
         if (
             self._state != PreparedSessionState.PREPARED
@@ -364,13 +407,7 @@ class PreparedChildSession:
 
     @property
     def exact_command(self) -> tuple[str, ...]:
-        """Return the final helper argv without executing it.
-
-        This is the exact command a future authorization integration
-        must bind to its policy decision.
-
-        No sudo arguments are included in this command vector.
-        """
+        """Return the final helper argv without executing it."""
 
         return (
             self._config.executable,
@@ -381,20 +418,15 @@ class PreparedChildSession:
 
     @property
     def closed(self) -> bool:
-        """Whether the prepared endpoint has been consumed or closed."""
+        """Whether the endpoint has been consumed or closed."""
 
         return self._state in (
             PreparedSessionState.TRANSFERRED,
             PreparedSessionState.CLOSED,
         )
 
-    def launch(self) -> LaunchedChild:
-        """Launch the configured helper and authenticate its socket peer.
-
-        The expected peer PID is the exact PID returned by Popen.
-
-        This method never adds sudo or changes process credentials.
-        """
+    def _startup_deadline(self) -> float:
+        """Validate the prepared endpoint and its remaining lifetime."""
 
         if self._state != PreparedSessionState.PREPARED:
             raise ChildLaunchError(
@@ -411,7 +443,6 @@ class PreparedChildSession:
                 "Prepared endpoint is incomplete."
             )
 
-        # An unused endpoint must not remain valid indefinitely.
         deadline = (
             self._prepared_at
             + self._config.startup_timeout_seconds
@@ -423,7 +454,30 @@ class PreparedChildSession:
                 "Prepared endpoint expired before launch."
             )
 
-        # The final argv is computed before changing lifecycle state.
+        return deadline
+
+    def _launch_with_factory(
+        self,
+        process_factory: ProcessFactory,
+        peer_pid_verifier: PeerPidVerifier,
+    ) -> LaunchedChild:
+        """Consume the endpoint through one authenticated launch.
+
+        The process factory receives the exact prepared helper argv.
+
+        The verifier receives the connected socket and process-group
+        leader and must return the independently verified helper PID.
+
+        The verifier must reject inconsistent credentials, identity,
+        effective UID, or provenance before returning for a
+        privileged launch.
+
+        This transport function cannot establish whether the
+        external process factory used the inspected sudo command.
+        That responsibility remains with the authorized executor.
+        """
+
+        deadline = self._startup_deadline()
         command = self.exact_command
 
         self._state = PreparedSessionState.LAUNCHING
@@ -434,17 +488,28 @@ class PreparedChildSession:
         transferred = False
 
         try:
-            process = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                shell=False,
-                close_fds=True,
-                start_new_session=True,
-                cwd="/",
-                env=dict(_CHILD_ENVIRONMENT),
-            )
+            process = process_factory(command)
+
+            if not isinstance(process, subprocess.Popen):
+                raise ChildLaunchError(
+                    "Process factory did not return a subprocess."
+                )
+
+            if (
+                type(process.pid) is not int
+                or process.pid <= 1
+            ):
+                raise ChildLaunchError(
+                    "Launched process has an invalid PID."
+                )
+
+            # An external launcher must return the isolated
+            # process-group leader it created. Reject a process
+            # whose group is visibly different before proceeding.
+            if os.getpgid(process.pid) != process.pid:
+                raise ChildLaunchError(
+                    "Launched process is not its process-group leader."
+                )
 
             while True:
                 remaining = deadline - time.monotonic()
@@ -459,6 +524,11 @@ class PreparedChildSession:
                         "Child exited before authentication."
                     )
 
+                if self._listener is None:
+                    raise ChildLaunchError(
+                        "Prepared listener is unavailable."
+                    )
+
                 self._listener.settimeout(
                     min(remaining, 0.1)
                 )
@@ -469,19 +539,52 @@ class PreparedChildSession:
                 except socket.timeout:
                     continue
 
+            # Verify the kernel credentials before allowing the
+            # external verifier to inspect process identity.
+            peer = inspect_linux_peer(connection)
+
+            expected_pid = peer_pid_verifier(
+                connection,
+                process,
+            )
+
+            if (
+                type(expected_pid) is not int
+                or expected_pid <= 1
+                or expected_pid != peer.pid
+            ):
+                raise SessionIdentityError(
+                    "External helper PID verification failed."
+                )
+
+            if time.monotonic() >= deadline:
+                raise ChildLaunchError(
+                    "Authentication deadline exceeded."
+                )
+
             session = PrivilegedSession(
                 connection,
-                expected_peer_pid=process.pid,
+                expected_peer_pid=expected_pid,
                 timeout_seconds=(
                     self._config.session_timeout_seconds
                 ),
                 max_messages=self._config.max_messages,
             )
 
-            session.verify_peer()
+            verified_peer = session.verify_peer()
 
-            # The authenticated session now owns this connection.
+            if verified_peer != peer:
+                raise SessionIdentityError(
+                    "Socket peer identity changed during authentication."
+                )
+
+            # The authenticated session now owns the connection.
             connection = None
+
+            if self._directory is None:
+                raise ChildLaunchError(
+                    "Prepared session directory is unavailable."
+                )
 
             launched = LaunchedChild(
                 process,
@@ -531,6 +634,88 @@ class PreparedChildSession:
 
             self._directory = None
             self._endpoint = None
+
+    def launch(self) -> LaunchedChild:
+        """Launch the ordinary non-elevating helper.
+
+        Preserve exact PID authentication for the direct child.
+        No sudo invocation or privilege transition occurs.
+        """
+
+        def start_process(
+            command: tuple[str, ...],
+        ) -> subprocess.Popen[bytes]:
+            return subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+                close_fds=True,
+                start_new_session=True,
+                cwd="/",
+                env=dict(_CHILD_ENVIRONMENT),
+            )
+
+        def verify_direct_child(
+            connection: socket.socket,
+            process: subprocess.Popen[bytes],
+        ) -> int:
+            peer = inspect_linux_peer(connection)
+
+            if peer.pid != process.pid:
+                raise SessionIdentityError(
+                    "Socket peer PID differs from the direct child."
+                )
+
+            return process.pid
+
+        return self._launch_with_factory(
+            start_process,
+            verify_direct_child,
+        )
+
+    def launch_with_verified_process(
+        self,
+        process_factory: ProcessFactory,
+        peer_pid_verifier: PeerPidVerifier,
+    ) -> LaunchedChild:
+        """Launch through a separately reviewed process integration.
+
+        The process factory must:
+
+        - Use only a previously inspected exact command.
+        - Start a new isolated process session.
+        - Return the actual process-group leader.
+        - Never use a shell or interactive password prompt.
+
+        The peer verifier must:
+
+        - Authenticate Linux socket peer credentials.
+        - Verify the actual helper PID independently.
+        - Establish required effective-UID and process provenance.
+        - Reject ambiguous or mismatched identities.
+
+        This method does not authorize sudo, establish root, or
+        attest that the supplied callbacks implement these rules.
+
+        Only a trusted, reviewed executor should call this API.
+        """
+
+        if not callable(process_factory):
+            raise TypeError(
+                "A callable process factory is required."
+            )
+
+        if not callable(peer_pid_verifier):
+            raise TypeError(
+                "A callable peer PID verifier is required."
+            )
+
+        return self._launch_with_factory(
+            process_factory,
+            peer_pid_verifier,
+        )
 
     def close(self) -> None:
         """Discard an unused endpoint without launching a process."""
@@ -588,7 +773,7 @@ def prepare_child_session(
     The caller must close the preparation if it does not launch.
 
     This function does not check sudo policy, grant authorization,
-    or perform any privilege transition.
+    or perform a privilege transition.
     """
 
     return PreparedChildSession(config)
@@ -597,12 +782,12 @@ def prepare_child_session(
 def launch_child(
     config: ChildLaunchConfig,
 ) -> LaunchedChild:
-    """Launch a fixed non-elevating helper using a prepared endpoint.
+    """Launch a fixed non-elevating helper through a prepared endpoint.
 
-    This compatibility wrapper preserves the existing public API.
+    Preserve the existing public API.
 
-    The helper must accept --envsight-session-socket PATH as its final
-    two arguments and connect after exec.
+    The helper must accept --envsight-session-socket PATH as its
+    final two arguments and connect after exec.
 
     The returned peer identity does not attest effective UID.
     """
