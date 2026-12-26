@@ -12,10 +12,13 @@ Security properties:
 - Standard input is disconnected.
 - Real subprocess output is bounded during capture, not afterward.
 - Execution time is bounded using a monotonic deadline.
-- The subprocess group is terminated on timeout or output overflow.
+- Process-group cleanup does not depend on the leader remaining alive.
 - Sudo output is never treated as executable authorization.
 - Successful policy listing never proves root access.
 - Ambiguous and failed checks never become positive grants.
+
+Process groups provide best-effort cleanup, not a security sandbox.
+Descendants that create independent sessions are not contained.
 
 This module is an inspection component, not a privilege-escalation
 executor. Its caller must enforce the active inspection policy.
@@ -44,14 +47,11 @@ from .transition_prerequisites import (
 )
 
 
-# Preserve the original subprocess class before tests can patch Popen.
+# Retain the original subprocess class before test-time patching.
 #
-# Patching subprocess.Popen replaces that attribute with a MagicMock.
-# Performing isinstance(process, subprocess.Popen) afterward can raise
-# TypeError because the patched attribute is no longer a type.
-#
-# Keeping this reference also ensures that production subprocesses
-# cannot silently enter the legacy mocked-process capture path.
+# Mocking subprocess.Popen replaces the module attribute with a mock.
+# Using the saved class prevents invalid isinstance() checks and keeps
+# real subprocesses on the bounded streaming path.
 _REAL_POPEN_CLASS = subprocess.Popen
 
 
@@ -109,51 +109,69 @@ class _CaptureResult:
 def _terminate_process_group(
     process: subprocess.Popen[bytes],
 ) -> None:
-    """Terminate an unfinished inspection process group.
+    """Best-effort termination of the original subprocess group.
 
-    The subprocess is created with start_new_session=True, so its PID
-    initially identifies its own process group.
+    Every real inspection subprocess starts a new session, so its
+    original PID is also its initial process-group identifier.
 
-    Never signal the caller's process group.
+    A group leader may exit while descendants remain alive. Therefore,
+    process.poll() must not determine whether killpg() is attempted.
 
-    This implementation does not guarantee termination of descendants
-    after the original group leader has already exited. That case
-    requires additional process-lifecycle hardening.
+    A valid positive PID and a check against the caller's process group
+    prevent accidental signaling of the current process group.
+
+    This is not a complete containment mechanism. Descendants that
+    leave the original group are outside its reach. PID reuse is also
+    not eliminated by this best-effort cleanup mechanism.
     """
 
     try:
         pid = process.pid
 
         if (
-            not isinstance(pid, int)
-            or isinstance(pid, bool)
+            type(pid) is not int
             or pid <= 0
         ):
             return
 
-        if process.poll() is not None:
-            return
-
+        # Never signal the process group containing EnvSight itself.
         if pid == os.getpgrp():
             return
 
         try:
+            # Attempt group termination even when the leader exited.
+            # Descendants may still hold inherited output pipes.
             os.killpg(pid, signal.SIGKILL)
+
         except ProcessLookupError:
-            return
-        except OSError:
+            # The original group no longer exists.
+            pass
+
+        except PermissionError:
+            # A direct kill is only a fallback; it cannot guarantee
+            # termination of other group members.
             try:
-                process.kill()
-            except OSError:
+                if process.poll() is None:
+                    process.kill()
+            except (OSError, ValueError):
                 pass
 
+        except OSError:
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except (OSError, ValueError):
+                pass
+
+        # Reap the original child where possible. Descendants are not
+        # necessarily children of this process and cannot be reaped here.
         try:
             process.wait(timeout=2)
         except (OSError, subprocess.TimeoutExpired):
             pass
 
     except (OSError, ValueError, TypeError):
-        # Cleanup errors must never produce a successful result.
+        # Cleanup failure must never convert an inspection into success.
         pass
 
 
@@ -165,10 +183,9 @@ def _capture_bounded_output(
 ) -> tuple[str, bool]:
     """Decode output while enforcing a final byte ceiling.
 
-    This helper remains available for compatibility with existing
-    tests and callers.
-
-    Real subprocesses are separately bounded during capture.
+    This helper preserves compatibility with existing tests and
+    callers. Real subprocesses are independently bounded during
+    streaming capture.
     """
 
     separator = b"\n" if stdout and stderr else b""
@@ -177,7 +194,10 @@ def _capture_bounded_output(
     truncated = len(combined) > maximum_bytes
     bounded = combined[:maximum_bytes]
 
-    return bounded.decode("utf-8", errors="replace"), truncated
+    return bounded.decode(
+        "utf-8",
+        errors="replace",
+    ), truncated
 
 
 def _capture_streaming(
@@ -186,18 +206,18 @@ def _capture_streaming(
     timeout_seconds: float,
     maximum_bytes: int,
 ) -> _CaptureResult:
-    """Read real subprocess pipes with an aggregate byte ceiling.
+    """Capture real subprocess pipes with a shared output budget.
 
-    A selector monitors stdout and stderr without allowing either pipe
-    to accumulate unlimited data in Python memory.
+    A selector monitors stdout and stderr without buffering unlimited
+    output. At most maximum_bytes are retained across both streams.
 
-    The reader retains at most maximum_bytes of subprocess output.
-    Reading one additional byte detects a limit violation.
+    Reading one additional byte detects overflow without retaining
+    that byte.
 
-    Both pipes share the same output budget.
+    The same monotonic deadline applies to pipe capture and process
+    completion.
 
-    Timeout and overflow return failure indicators; callers terminate
-    the process group and never interpret partial output as success.
+    Pipe EOF alone does not prove that the child has exited.
     """
 
     if process.stdout is None or process.stderr is None:
@@ -223,7 +243,10 @@ def _capture_streaming(
         for name, stream in streams:
             descriptor = stream.fileno()
 
-            os.set_blocking(descriptor, False)
+            os.set_blocking(
+                descriptor,
+                False,
+            )
 
             selector.register(
                 stream,
@@ -241,7 +264,9 @@ def _capture_streaming(
                     timed_out=True,
                 )
 
-            events = selector.select(timeout=remaining)
+            events = selector.select(
+                timeout=remaining
+            )
 
             if not events:
                 continue
@@ -250,9 +275,7 @@ def _capture_streaming(
                 name = key.data
                 stream = key.fileobj
 
-                # Read only the remaining budget plus one byte.
-                # This prevents any single read from allocating an
-                # arbitrarily large output buffer.
+                # One extra byte is sufficient to detect overflow.
                 read_size = min(
                     4096,
                     maximum_bytes - total_bytes + 1,
@@ -286,8 +309,7 @@ def _capture_streaming(
                 captured[name].extend(chunk)
                 total_bytes += len(chunk)
 
-    # EOF on both pipes does not prove that the child has exited.
-    # Continue enforcing the original monotonic deadline.
+    # Both pipes reached EOF, but the child might still be running.
     remaining = deadline - time.monotonic()
 
     if remaining <= 0:
@@ -299,6 +321,7 @@ def _capture_streaming(
 
     try:
         process.wait(timeout=remaining)
+
     except subprocess.TimeoutExpired:
         return _CaptureResult(
             stdout=bytes(captured["stdout"]),
@@ -318,20 +341,19 @@ def _capture_legacy_mock(
     timeout_seconds: float,
     maximum_bytes: int,
 ) -> _CaptureResult:
-    """Compatibility adapter exclusively for mocked subprocesses.
+    """Compatibility adapter for existing mocked subprocess tests.
 
-    Production subprocesses must always use _capture_streaming.
+    Real subprocesses must always use _capture_streaming.
 
-    Existing tests replace Popen with a mock exposing communicate()
-    but without operating-system pipes.
-
-    This compatibility path is not a production capture mechanism.
+    Test doubles expose communicate() without actual operating-system
+    pipe descriptors. This adapter exists only for those test doubles.
     """
 
     try:
         stdout, stderr = process.communicate(
             timeout=timeout_seconds
         )
+
     except subprocess.TimeoutExpired:
         return _CaptureResult(
             stdout=b"",
@@ -339,7 +361,10 @@ def _capture_legacy_mock(
             timed_out=True,
         )
 
-    if not isinstance(stdout, bytes) or not isinstance(stderr, bytes):
+    if (
+        not isinstance(stdout, bytes)
+        or not isinstance(stderr, bytes)
+    ):
         raise TypeError(
             "Mocked subprocess output must contain bytes."
         )
@@ -368,14 +393,10 @@ def _capture_legacy_mock(
 def _has_real_pipes(
     process: subprocess.Popen[bytes],
 ) -> bool:
-    """Determine whether a genuine subprocess exposes usable pipes.
+    """Check whether a real subprocess exposes both required pipes.
 
-    The original Popen class is retained in _REAL_POPEN_CLASS.
-
-    This prevents test-time monkeypatching of subprocess.Popen from
-    invalidating isinstance checks.
-
-    Genuine subprocesses without valid pipes must fail closed.
+    Use the preserved Popen class so monkeypatching does not change
+    the meaning of the type check.
     """
 
     if not isinstance(process, _REAL_POPEN_CLASS):
@@ -394,12 +415,12 @@ def _has_real_pipes(
 
 
 class SudoPermissionVerifier:
-    """Inspect the built-in sudo method with fixed command arguments.
+    """Inspect the built-in sudo method using fixed command arguments.
 
-    The verifier does not accept arbitrary commands, sudo options,
-    executable paths, or shell fragments from callers.
+    The verifier accepts no arbitrary command, executable path, sudo
+    option, or shell fragment from its caller.
 
-    It does not grant transition authorization.
+    It does not grant privilege-transition authorization.
     """
 
     def __init__(
@@ -441,7 +462,7 @@ class SudoPermissionVerifier:
         The caller must enforce the active assessment policy before
         invoking this method.
 
-        This function does not attempt a privilege transition.
+        No privilege transition is attempted.
         """
 
         if not isinstance(method, TransitionMethod):
@@ -485,7 +506,7 @@ class SudoPermissionVerifier:
                 reason=reason,
             )
 
-        # Revalidate executable trust immediately before launch.
+        # Repeat the trust check immediately before process launch.
         trusted, reason = _inspect_executable(
             executable
         )
@@ -499,11 +520,11 @@ class SudoPermissionVerifier:
             )
 
         process: subprocess.Popen[bytes] | None = None
+        cleanup_required = False
 
         try:
-            # -n prevents interactive authentication.
-            # -l requests policy information without executing
-            # a privileged target command.
+            # -n: prohibit interactive authentication.
+            # -l: list sudo policy without running a target command.
             process = subprocess.Popen(
                 (executable, "-n", "-l"),
                 stdin=subprocess.DEVNULL,
@@ -526,9 +547,8 @@ class SudoPermissionVerifier:
                 process,
                 _REAL_POPEN_CLASS,
             ):
-                # Compatibility for mocked Popen objects only.
-                #
-                # Genuine subprocesses never enter this branch.
+                # Compatibility with existing mocked-Popen tests.
+                # Real subprocesses never use communicate() here.
                 capture = _capture_legacy_mock(
                     process,
                     timeout_seconds=self.timeout_seconds,
@@ -536,16 +556,12 @@ class SudoPermissionVerifier:
                 )
 
             else:
-                # Never fall back to unbounded communicate() for
-                # a genuine subprocess with missing pipes.
                 raise ValueError(
                     "Real subprocess did not provide required pipes."
                 )
 
             if capture.timed_out:
-                _terminate_process_group(
-                    process
-                )
+                cleanup_required = True
 
                 return SudoVerificationResult(
                     method_id=method.identifier,
@@ -557,9 +573,7 @@ class SudoPermissionVerifier:
                 )
 
             if capture.output_exceeded:
-                _terminate_process_group(
-                    process
-                )
+                cleanup_required = True
 
                 output, _ = _capture_bounded_output(
                     capture.stdout,
@@ -586,6 +600,8 @@ class SudoPermissionVerifier:
             )
 
             if truncated:
+                cleanup_required = True
+
                 return SudoVerificationResult(
                     method_id=method.identifier,
                     state=SudoVerificationState.INCONCLUSIVE,
@@ -612,9 +628,6 @@ class SudoPermissionVerifier:
                     output=output,
                 )
 
-            # Sudo diagnostics differ across platforms, PAM
-            # configurations, and locales. Nonzero exit status
-            # does not establish the exact cause.
             return SudoVerificationResult(
                 method_id=method.identifier,
                 state=SudoVerificationState.INCONCLUSIVE,
@@ -629,10 +642,7 @@ class SudoPermissionVerifier:
             )
 
         except (OSError, ValueError, TypeError):
-            if process is not None:
-                _terminate_process_group(
-                    process
-                )
+            cleanup_required = True
 
             return SudoVerificationResult(
                 method_id=method.identifier,
@@ -645,14 +655,14 @@ class SudoPermissionVerifier:
 
         finally:
             if process is not None:
-                # Real subprocesses are normally reaped by the
-                # streaming reader. Ensure unfinished children
-                # receive a termination request.
+                # On timeout, overflow, or capture error, terminate
+                # the original group regardless of leader exit status.
+                #
+                # On other paths, also clean up a child that has not
+                # completed. Keep all cleanup best-effort.
                 try:
-                    if process.poll() is None:
-                        _terminate_process_group(
-                            process
-                        )
+                    if cleanup_required or process.poll() is None:
+                        _terminate_process_group(process)
                 except (OSError, ValueError, TypeError):
                     pass
 
@@ -663,7 +673,7 @@ class SudoPermissionVerifier:
                     if stream is not None:
                         try:
                             stream.close()
-                        except (OSError, AttributeError):
+                        except (OSError, AttributeError, ValueError):
                             pass
 
 
