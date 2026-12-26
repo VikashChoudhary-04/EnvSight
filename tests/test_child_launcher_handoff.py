@@ -1,34 +1,40 @@
-
-"""EnvSight — regression tests for external child-session handoff.
+"""EnvSight — security regression tests for external child-session handoff.
 
 Exercise the single-use external process handoff without invoking sudo,
 changing credentials, or performing privileged collection.
 
-The tests use a fixed Python child that connects to the prepared
-Unix-domain socket. Its process identity is verified using Linux
-SO_PEERCRED.
+The tests use fixed Python children and Linux Unix-domain sockets.
 
 Coverage includes:
 
 - Exact prepared command preservation.
 - Successful authenticated ownership transfer.
-- Independent peer PID verification.
-- Rejection of incorrect peer PIDs.
+- Independent kernel peer PID verification.
+- Rejection of incorrect and malformed peer PIDs.
 - Rejection of verifier failures.
 - Rejection of invalid process factory results.
 - Startup expiration and connection deadlines.
 - Single-use lifecycle enforcement.
 - Session and temporary-directory cleanup.
 - Preservation of the non-elevating launcher API.
+- Rejection of non-isolated process groups.
+- Direct-child cleanup when group ownership is unverified.
+- Group-wide cleanup only after ownership verification.
+- Cleanup following failed peer authentication.
+- Reaping of launched subprocesses.
+- Prevention of unsafe group signals to the test runner.
 
 These tests do not establish the security of a future sudo executor.
-That executor must separately verify authorization, effective UID,
-helper provenance, and the exact executed command.
+That executor must independently verify authorization, effective UID,
+helper provenance, exact execution identity, and lifecycle ownership.
+
+No test invokes sudo or attempts privilege escalation.
 """
 
 from __future__ import annotations
 
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -43,6 +49,8 @@ from envsight.child_launcher import (
     ChildLaunchConfig,
     ChildLaunchError,
     PreparedSessionState,
+    _is_verified_group_leader,
+    _stop_process_group,
     launch_child,
     prepare_child_session,
 )
@@ -63,8 +71,8 @@ pytestmark = pytest.mark.skipif(
 # The child connects to the exact socket supplied by the launcher.
 # It does not interpret commands received over the connection.
 #
-# The process remains alive until its parent closes the session
-# and terminates the isolated process group.
+# It remains alive until its parent closes the session and
+# terminates the isolated process.
 _CONNECTING_CHILD = """
 import socket
 import sys
@@ -82,7 +90,7 @@ with socket.socket(
 
 
 # This child deliberately never connects.
-# It is used to exercise bounded startup failure and cleanup.
+# It exercises bounded startup failure and cleanup.
 _NONCONNECTING_CHILD = """
 import time
 time.sleep(10)
@@ -139,11 +147,43 @@ def _start_process(
     )
 
 
+def _start_nonisolated_process(
+    command: tuple[str, ...],
+) -> subprocess.Popen[bytes]:
+    """Start a child without creating an isolated process group.
+
+    This deliberately violates the external handoff contract.
+
+    Tests using this helper must ensure that no group-wide signal
+    is sent to the caller's process group.
+    """
+
+    return subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        shell=False,
+        close_fds=True,
+        start_new_session=False,
+        cwd="/",
+        env={
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+        },
+    )
+
+
 def _verify_direct_peer(
     connection: socket.socket,
     process: subprocess.Popen[bytes],
 ) -> int:
-    """Authenticate the exact child PID using kernel credentials."""
+    """Authenticate the exact direct-child PID using kernel credentials.
+
+    This verifier is appropriate only for the non-elevated test child.
+    It does not prove effective UID zero or elevated provenance.
+    """
 
     peer = inspect_linux_peer(connection)
 
@@ -153,6 +193,32 @@ def _verify_direct_peer(
         )
 
     return peer.pid
+
+
+def _assert_removed(endpoint: str) -> None:
+    """Assert removal of both the socket and its private directory."""
+
+    assert not os.path.exists(endpoint)
+    assert not os.path.exists(os.path.dirname(endpoint))
+
+
+def _reap_test_process(
+    process: subprocess.Popen[bytes],
+) -> None:
+    """Reap a directly owned test child without group-wide signaling.
+
+    This fallback is used by tests that intentionally construct
+    malformed launch conditions. It must never kill a process group.
+    """
+
+    try:
+        if process.poll() is None:
+            process.kill()
+
+        process.wait(timeout=3)
+
+    except ProcessLookupError:
+        pass
 
 
 def test_successful_external_handoff() -> None:
@@ -183,21 +249,24 @@ def test_successful_external_handoff() -> None:
             assert observed_commands == [original_command]
             assert launched.pid == launched.peer_pid
             assert launched.pid > 1
+
             assert launched.session.peer_identity is not None
             assert launched.session.state == SessionState.PEER_VERIFIED
 
             assert prepared.state == PreparedSessionState.TRANSFERRED
             assert prepared.closed
 
-            # The directory remains owned by the launched session.
             assert os.path.isdir(directory)
+            assert os.path.exists(endpoint)
 
         finally:
             launched.close()
 
         assert launched.closed
         assert launched.session.state == SessionState.CLOSED
-        assert not os.path.exists(directory)
+        assert launched._process.poll() is not None
+
+        _assert_removed(endpoint)
 
 
 def test_external_handoff_preserves_exact_arguments() -> None:
@@ -230,7 +299,7 @@ def test_incorrect_verified_pid_is_rejected() -> None:
     """A verifier cannot substitute another PID for the socket peer."""
 
     with prepare_child_session(_config()) as prepared:
-        directory = os.path.dirname(prepared.endpoint)
+        endpoint = prepared.endpoint
 
         def incorrect_verifier(
             connection: socket.socket,
@@ -246,14 +315,15 @@ def test_incorrect_verified_pid_is_rejected() -> None:
 
         assert prepared.state == PreparedSessionState.CLOSED
         assert prepared.closed
-        assert not os.path.exists(directory)
+
+        _assert_removed(endpoint)
 
 
 def test_verifier_identity_failure_closes_endpoint() -> None:
-    """A rejected kernel identity cannot transfer session ownership."""
+    """A rejected kernel identity cannot transfer ownership."""
 
     with prepare_child_session(_config()) as prepared:
-        directory = os.path.dirname(prepared.endpoint)
+        endpoint = prepared.endpoint
 
         def reject_peer(
             connection: socket.socket,
@@ -270,20 +340,37 @@ def test_verifier_identity_failure_closes_endpoint() -> None:
             )
 
         assert prepared.state == PreparedSessionState.CLOSED
-        assert not os.path.exists(directory)
+
+        _assert_removed(endpoint)
 
 
-def test_invalid_verifier_return_type_is_rejected() -> None:
-    """Boolean PID values must not be accepted as integer identities."""
+@pytest.mark.parametrize(
+    "invalid_pid",
+    [
+        None,
+        False,
+        True,
+        0,
+        -1,
+        1,
+        "12345",
+        3.14,
+        (),
+    ],
+)
+def test_invalid_verifier_return_type_is_rejected(
+    invalid_pid: object,
+) -> None:
+    """Only an exact positive integer matching the peer PID is valid."""
 
     with prepare_child_session(_config()) as prepared:
-        directory = os.path.dirname(prepared.endpoint)
+        endpoint = prepared.endpoint
 
         def invalid_verifier(
             connection: socket.socket,
             process: subprocess.Popen[bytes],
-        ) -> bool:
-            return True
+        ) -> object:
+            return invalid_pid
 
         with pytest.raises(ChildLaunchError):
             prepared.launch_with_verified_process(
@@ -292,14 +379,15 @@ def test_invalid_verifier_return_type_is_rejected() -> None:
             )
 
         assert prepared.closed
-        assert not os.path.exists(directory)
+
+        _assert_removed(endpoint)
 
 
 def test_process_factory_failure_cleans_endpoint() -> None:
     """A failed process launch must not leave a reusable socket."""
 
     with prepare_child_session(_config()) as prepared:
-        directory = os.path.dirname(prepared.endpoint)
+        endpoint = prepared.endpoint
 
         def failing_factory(
             command: tuple[str, ...],
@@ -315,14 +403,15 @@ def test_process_factory_failure_cleans_endpoint() -> None:
             )
 
         assert prepared.state == PreparedSessionState.CLOSED
-        assert not os.path.exists(directory)
+
+        _assert_removed(endpoint)
 
 
 def test_invalid_process_factory_result_is_rejected() -> None:
     """The process factory must return a real subprocess handle."""
 
     with prepare_child_session(_config()) as prepared:
-        directory = os.path.dirname(prepared.endpoint)
+        endpoint = prepared.endpoint
 
         def invalid_factory(
             command: tuple[str, ...],
@@ -336,20 +425,24 @@ def test_invalid_process_factory_result_is_rejected() -> None:
             )
 
         assert prepared.closed
-        assert not os.path.exists(directory)
+
+        _assert_removed(endpoint)
 
 
 def test_expired_preparation_cannot_launch() -> None:
-    """An expired endpoint cannot be used to start a child."""
+    """An expired endpoint cannot start a child."""
 
     config = _config(
         startup_timeout_seconds=0.05,
     )
 
     with prepare_child_session(config) as prepared:
-        directory = os.path.dirname(prepared.endpoint)
+        endpoint = prepared.endpoint
 
-        time.sleep(0.08)
+        # Avoid a wall-clock delay by expiring the recorded
+        # monotonic preparation time directly.
+        assert prepared._prepared_at is not None
+        prepared._prepared_at -= 10
 
         with patch(
             "envsight.child_launcher.subprocess.Popen",
@@ -367,7 +460,8 @@ def test_expired_preparation_cannot_launch() -> None:
                 )
 
         assert prepared.closed
-        assert not os.path.exists(directory)
+
+        _assert_removed(endpoint)
 
 
 def test_nonconnecting_child_times_out() -> None:
@@ -379,7 +473,7 @@ def test_nonconnecting_child_times_out() -> None:
     )
 
     with prepare_child_session(config) as prepared:
-        directory = os.path.dirname(prepared.endpoint)
+        endpoint = prepared.endpoint
 
         with pytest.raises(ChildLaunchError):
             prepared.launch_with_verified_process(
@@ -388,7 +482,8 @@ def test_nonconnecting_child_times_out() -> None:
             )
 
         assert prepared.state == PreparedSessionState.CLOSED
-        assert not os.path.exists(directory)
+
+        _assert_removed(endpoint)
 
 
 def test_successful_handoff_cannot_be_reused() -> None:
@@ -407,7 +502,7 @@ def test_successful_handoff_cannot_be_reused() -> None:
 
 
 def test_failed_handoff_cannot_be_reused() -> None:
-    """A failed attempt permanently consumes the prepared endpoint."""
+    """A failed attempt permanently consumes the endpoint."""
 
     with prepare_child_session(_config()) as prepared:
 
@@ -471,7 +566,6 @@ def test_closing_unused_preparation_removes_endpoint() -> None:
     prepared = prepare_child_session(_config())
 
     endpoint = prepared.endpoint
-    directory = os.path.dirname(endpoint)
 
     assert os.path.exists(endpoint)
 
@@ -480,7 +574,8 @@ def test_closing_unused_preparation_removes_endpoint() -> None:
 
     assert prepared.closed
     assert prepared.state == PreparedSessionState.CLOSED
-    assert not os.path.exists(directory)
+
+    _assert_removed(endpoint)
 
     with pytest.raises(ChildLaunchError):
         prepared.launch_with_verified_process(
@@ -504,3 +599,350 @@ def test_handoff_does_not_invoke_sudo() -> None:
             _verify_direct_peer,
         ) as launched:
             assert launched.peer_pid == launched.pid
+
+
+def test_isolated_process_is_recognized_as_group_leader() -> None:
+    """A live child started in a new session must lead its group."""
+
+    process = _start_process(
+        (
+            _python_executable(),
+            "-c",
+            _NONCONNECTING_CHILD,
+        )
+    )
+
+    try:
+        assert _is_verified_group_leader(process)
+        assert os.getpgid(process.pid) == process.pid
+
+    finally:
+        _stop_process_group(
+            process,
+            group_ownership_verified=True,
+        )
+
+    assert process.poll() is not None
+
+
+def test_nonisolated_process_is_not_verified_group_leader() -> None:
+    """A child sharing the caller's process group must be rejected."""
+
+    process = _start_nonisolated_process(
+        (
+            _python_executable(),
+            "-c",
+            _NONCONNECTING_CHILD,
+        )
+    )
+
+    try:
+        assert os.getpgid(process.pid) != process.pid
+        assert not _is_verified_group_leader(process)
+
+    finally:
+        _reap_test_process(process)
+
+    assert process.poll() is not None
+
+
+def test_unverified_group_cleanup_never_calls_killpg() -> None:
+    """Unverified ownership must permit only direct-child cleanup."""
+
+    process = _start_nonisolated_process(
+        (
+            _python_executable(),
+            "-c",
+            _NONCONNECTING_CHILD,
+        )
+    )
+
+    try:
+        with patch(
+            "envsight.child_launcher.os.killpg",
+            side_effect=AssertionError(
+                "Unverified process group must not be signaled."
+            ),
+        ) as killpg:
+            _stop_process_group(
+                process,
+                group_ownership_verified=False,
+            )
+
+        killpg.assert_not_called()
+
+        assert process.poll() is not None
+
+    finally:
+        _reap_test_process(process)
+
+
+def test_prior_group_verification_cannot_override_fresh_check() -> None:
+    """A stale ownership claim must not authorize group signaling."""
+
+    process = _start_nonisolated_process(
+        (
+            _python_executable(),
+            "-c",
+            _NONCONNECTING_CHILD,
+        )
+    )
+
+    try:
+        # Deliberately pass a stale/incorrect ownership assertion.
+        # The cleanup function must independently check again.
+        with patch(
+            "envsight.child_launcher.os.killpg",
+            side_effect=AssertionError(
+                "Fresh ownership verification was bypassed."
+            ),
+        ) as killpg:
+            _stop_process_group(
+                process,
+                group_ownership_verified=True,
+            )
+
+        killpg.assert_not_called()
+
+        assert process.poll() is not None
+
+    finally:
+        _reap_test_process(process)
+
+
+def test_verified_group_cleanup_uses_group_signal() -> None:
+    """Verified ownership permits cleanup of an isolated group."""
+
+    process = _start_process(
+        (
+            _python_executable(),
+            "-c",
+            _NONCONNECTING_CHILD,
+        )
+    )
+
+    original_killpg = os.killpg
+
+    try:
+        assert _is_verified_group_leader(process)
+
+        with patch(
+            "envsight.child_launcher.os.killpg",
+            wraps=original_killpg,
+        ) as killpg:
+            _stop_process_group(
+                process,
+                group_ownership_verified=True,
+            )
+
+        killpg.assert_called_once_with(
+            process.pid,
+            signal.SIGKILL,
+        )
+
+        assert process.poll() is not None
+
+    finally:
+        _reap_test_process(process)
+
+
+def test_nonisolated_external_handoff_rejected_without_group_signal() -> None:
+    """A non-isolated factory result must fail without unsafe killpg."""
+
+    prepared = prepare_child_session(_config())
+
+    endpoint = prepared.endpoint
+
+    launched: list[subprocess.Popen[bytes]] = []
+
+    def nonisolated_factory(
+        command: tuple[str, ...],
+    ) -> subprocess.Popen[bytes]:
+        process = _start_nonisolated_process(command)
+        launched.append(process)
+        return process
+
+    try:
+        with patch(
+            "envsight.child_launcher.os.killpg",
+            side_effect=AssertionError(
+                "Non-isolated handoff attempted group termination."
+            ),
+        ) as killpg:
+            with pytest.raises(ChildLaunchError):
+                prepared.launch_with_verified_process(
+                    nonisolated_factory,
+                    _verify_direct_peer,
+                )
+
+        killpg.assert_not_called()
+
+        assert prepared.state == PreparedSessionState.CLOSED
+        assert prepared.closed
+
+        _assert_removed(endpoint)
+
+        assert len(launched) == 1
+        assert launched[0].poll() is not None
+
+    finally:
+        for process in launched:
+            _reap_test_process(process)
+
+        prepared.close()
+
+
+def test_failed_authentication_reaps_isolated_child() -> None:
+    """Rejected peer authentication must terminate the launched child."""
+
+    prepared = prepare_child_session(_config())
+
+    endpoint = prepared.endpoint
+
+    launched: list[subprocess.Popen[bytes]] = []
+
+    def recording_factory(
+        command: tuple[str, ...],
+    ) -> subprocess.Popen[bytes]:
+        process = _start_process(command)
+        launched.append(process)
+        return process
+
+    def rejecting_verifier(
+        connection: socket.socket,
+        process: subprocess.Popen[bytes],
+    ) -> int:
+        raise SessionIdentityError(
+            "Synthetic authentication failure."
+        )
+
+    try:
+        with pytest.raises(ChildLaunchError):
+            prepared.launch_with_verified_process(
+                recording_factory,
+                rejecting_verifier,
+            )
+
+        assert prepared.state == PreparedSessionState.CLOSED
+
+        _assert_removed(endpoint)
+
+        assert len(launched) == 1
+        assert launched[0].poll() is not None
+
+    finally:
+        for process in launched:
+            _reap_test_process(process)
+
+        prepared.close()
+
+
+def test_successful_handoff_cleanup_reaps_child() -> None:
+    """Transferred ownership must include subprocess reaping."""
+
+    prepared = prepare_child_session(_config())
+
+    endpoint = prepared.endpoint
+
+    child = prepared.launch_with_verified_process(
+        _start_process,
+        _verify_direct_peer,
+    )
+
+    try:
+        assert prepared.state == PreparedSessionState.TRANSFERRED
+        assert not child.closed
+        assert child._process.poll() is None
+
+    finally:
+        child.close()
+
+    assert child.closed
+    assert child._process.poll() is not None
+
+    _assert_removed(endpoint)
+
+
+def test_successful_handoff_close_is_idempotent() -> None:
+    """Repeated closure must not reuse or signal an old process group."""
+
+    prepared = prepare_child_session(_config())
+
+    endpoint = prepared.endpoint
+
+    child = prepared.launch_with_verified_process(
+        _start_process,
+        _verify_direct_peer,
+    )
+
+    child.close()
+
+    assert child.closed
+    assert child._process.poll() is not None
+
+    with patch(
+        "envsight.child_launcher.os.killpg",
+        side_effect=AssertionError(
+            "Repeated close must not signal a process group."
+        ),
+    ) as killpg:
+        child.close()
+
+    killpg.assert_not_called()
+
+    _assert_removed(endpoint)
+
+
+def test_exited_process_cannot_establish_fresh_group_ownership() -> None:
+    """An exited leader cannot supply current group ownership evidence."""
+
+    process = subprocess.Popen(
+        (
+            _python_executable(),
+            "-c",
+            "import sys; sys.exit(0)",
+        ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    process.wait(timeout=3)
+
+    assert not _is_verified_group_leader(process)
+
+    with patch(
+        "envsight.child_launcher.os.killpg",
+        side_effect=AssertionError(
+            "An exited leader must not trigger group signaling."
+        ),
+    ) as killpg:
+        _stop_process_group(
+            process,
+            group_ownership_verified=True,
+        )
+
+    killpg.assert_not_called()
+
+    assert process.poll() is not None
+
+
+def test_peer_credentials_do_not_prove_effective_root() -> None:
+    """A kernel socket UID is not an effective-UID attestation."""
+
+    with prepare_child_session(_config()) as prepared:
+        with prepared.launch_with_verified_process(
+            _start_process,
+            _verify_direct_peer,
+        ) as launched:
+            peer = launched.session.peer_identity
+
+            assert peer is not None
+            assert peer.pid == launched.peer_pid
+            assert peer.uid == os.getuid()
+            assert peer.gid == os.getgid()
+
+            # SO_PEERCRED reports the peer's real UID.
+            # It does not independently attest effective UID.
+            assert not hasattr(peer, "euid")
