@@ -1,9 +1,7 @@
 """EnvSight — fail-closed sudo execution coordinator.
 
-Coordinate a live sudo preflight, fresh authorization checks, and
-the exact approved execution command.
-
-This implementation deliberately does not launch sudo.
+Coordinate live sudo preflight validation, fresh authorization checks,
+exact helper launch binding, and a non-executing sudo process factory.
 
 Security boundaries:
 
@@ -16,16 +14,19 @@ Security boundaries:
 - The prepared endpoint must remain live and unused.
 - The final command must match the inspected helper command.
 - Executable trust is checked by the existing command builder.
-- Optional launch-binding validation requires the current EnvSight
-  PID and exact prepared socket path in the approved command.
+- Launch-binding validation requires the current EnvSight PID and
+  the exact prepared socket path in the approved command.
 - Launch-binding validation never changes approved arguments.
+- A sudo launch specification must preserve the approved argv.
+- The process factory must retain fixed, noninteractive settings.
+- No readiness or launch-binding result authorizes execution.
 - Validation does not transfer endpoint ownership.
 - Any failed validation closes the preflight and its endpoint.
 - No shell, sudo process, or helper is launched.
 - No root identity or completed transition is claimed.
 
-Readiness and launch-binding results are point-in-time observations.
-Neither result is a transferable execution authorization.
+Readiness, launch binding, and launch specification are point-in-time
+observations, not transferable execution authorization.
 
 Actual execution remains disabled pending authenticated launcher
 integration, kernel identity checks, provenance verification, and
@@ -52,6 +53,10 @@ from .sudo_command_authorization import (
 from .sudo_execution_command import (
     SudoExecutionCommand,
     build_sudo_execution_command,
+)
+from .sudo_process_factory import (
+    SudoProcessFactory,
+    SudoProcessLaunchSpec,
 )
 from .sudo_transition_preflight import (
     SudoTransitionPreflight,
@@ -84,6 +89,13 @@ class SudoLaunchBindingState(str, Enum):
     """State of the exact helper launch-binding assessment."""
 
     VERIFIED = "verified"
+    BLOCKED = "blocked"
+
+
+class SudoLaunchSpecificationState(str, Enum):
+    """State of the integrated, non-executing launch assessment."""
+
+    PREPARED = "prepared"
     BLOCKED = "blocked"
 
 
@@ -147,6 +159,42 @@ class SudoLaunchBinding:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class SudoLaunchSpecification:
+    """Result of binding the approved command to launch controls.
+
+    PREPARED means that the exact approved helper command,
+    current socket-owner binding, and fixed subprocess settings
+    were structurally validated.
+
+    The contained specification cannot execute a process.
+
+    This object must never be treated as a reusable privilege
+    authorization or proof that root was acquired.
+    """
+
+    state: SudoLaunchSpecificationState
+    reason: str
+    method_id: str
+    specification: SudoProcessLaunchSpec | None = None
+
+    @property
+    def prepared(self) -> bool:
+        """Whether a validated, non-executing specification exists."""
+
+        return (
+            self.state == SudoLaunchSpecificationState.PREPARED
+            and self.specification is not None
+            and self.specification.prepared
+        )
+
+    @property
+    def root_transition_verified(self) -> bool:
+        """Preparing launch arguments never proves root execution."""
+
+        return False
+
+
 class SudoExecutor:
     """Validate one live sudo preflight without launching a process.
 
@@ -155,8 +203,11 @@ class SudoExecutor:
     Successful readiness leaves the prepared endpoint owned by the
     preflight. The caller must close the executor or preflight.
 
-    Launch-binding inspection is optional and separate from readiness.
-    It cannot turn a blocked readiness result into a permitted one.
+    Launch-binding inspection is separate and single-use.
+
+    Launch-specification inspection is also single-use. It requires
+    successful readiness and launch binding before constructing the
+    non-executing process factory.
 
     Failed validation closes the preflight to prevent reuse of stale
     evidence or a prepared endpoint.
@@ -179,9 +230,11 @@ class SudoExecutor:
         self._preflight = preflight
         self._attempted = False
         self._binding_attempted = False
+        self._specification_attempted = False
 
         self._readiness: SudoExecutionReadiness | None = None
         self._launch_binding: SudoLaunchBinding | None = None
+        self._launch_specification: SudoLaunchSpecification | None = None
 
     @property
     def readiness(self) -> SudoExecutionReadiness | None:
@@ -194,6 +247,12 @@ class SudoExecutor:
         """Return the optional launch-binding observation."""
 
         return self._launch_binding
+
+    @property
+    def launch_specification(self) -> SudoLaunchSpecification | None:
+        """Return the non-executing launch-specification observation."""
+
+        return self._launch_specification
 
     @property
     def root_transition_verified(self) -> bool:
@@ -549,6 +608,158 @@ class SudoExecutor:
 
         return expected_pid, expected_endpoint
 
+    def inspect_launch_specification(self) -> SudoLaunchSpecification:
+        """Bind the approved helper to fixed, non-executing launch controls.
+
+        Requires successful readiness and launch-binding inspections.
+
+        The independently supplied prepared command is obtained
+        directly from the still-owned PreparedChildSession.
+
+        The factory must preserve the exact sudo-approved argv and
+        enforce the fixed subprocess configuration.
+
+        This method does not call factory.launch(), subprocess.Popen,
+        or any other process-creation API.
+
+        Failed validation closes the prepared endpoint.
+        """
+
+        if self._specification_attempted:
+            raise SudoExecutorError(
+                "Sudo launch-specification inspection is single-use."
+            )
+
+        self._specification_attempted = True
+
+        try:
+            specification = self._validate_launch_specification()
+
+            self._launch_specification = SudoLaunchSpecification(
+                state=SudoLaunchSpecificationState.PREPARED,
+                reason=(
+                    "The exact sudo-approved command is bound to "
+                    "fixed noninteractive launch controls. Execution "
+                    "remains disabled and root identity is unverified."
+                ),
+                method_id=TRUSTED_SUDO_METHOD_ID,
+                specification=specification,
+            )
+
+            return self._launch_specification
+
+        except Exception:
+            # A failed launch-specification inspection permanently
+            # invalidates the current prepared endpoint.
+            self._preflight.close()
+
+            self._launch_specification = SudoLaunchSpecification(
+                state=SudoLaunchSpecificationState.BLOCKED,
+                reason=(
+                    "The approved sudo command could not be bound "
+                    "to a safe process-launch specification."
+                ),
+                method_id=TRUSTED_SUDO_METHOD_ID,
+            )
+
+            return self._launch_specification
+
+    def _validate_launch_specification(self) -> SudoProcessLaunchSpec:
+        """Validate current ownership and construct the factory."""
+
+        preflight = self._preflight
+        readiness = self._readiness
+        binding = self._launch_binding
+
+        if (
+            readiness is None
+            or not readiness.ready
+            or readiness.command is None
+        ):
+            raise SudoExecutorError(
+                "Successful readiness inspection is required."
+            )
+
+        if (
+            binding is None
+            or not binding.verified
+            or binding.expected_parent_pid is None
+            or binding.socket_path is None
+        ):
+            raise SudoExecutorError(
+                "Verified helper launch binding is required."
+            )
+
+        if preflight.closed or preflight.transferred:
+            raise SudoExecutorError(
+                "The prepared sudo session is no longer available."
+            )
+
+        prepared = preflight._prepared
+
+        if (
+            not isinstance(prepared, PreparedChildSession)
+            or prepared.closed
+            or prepared.state != PreparedSessionState.PREPARED
+        ):
+            raise SudoExecutorError(
+                "The prepared endpoint is no longer available."
+            )
+
+        # Binding is a point-in-time observation. Revalidate the
+        # current process PID and endpoint before building the spec.
+        if (
+            type(binding.expected_parent_pid) is not int
+            or binding.expected_parent_pid != os.getpid()
+            or binding.socket_path != prepared.endpoint
+        ):
+            raise SudoExecutorError(
+                "The helper launch binding is no longer current."
+            )
+
+        exact_command = preflight.exact_command
+
+        if readiness.command.target_command != exact_command:
+            raise SudoExecutorError(
+                "The sudo-approved helper command changed."
+            )
+
+        # The independently prepared argv must match the command
+        # whose exact arguments were approved by sudo inspection.
+        prepared_command = prepared.exact_command
+
+        if exact_command.argv != prepared_command:
+            raise SudoExecutorError(
+                "The prepared helper argv differs from sudo approval."
+            )
+
+        factory = SudoProcessFactory(
+            readiness.command,
+            prepared_command,
+        )
+
+        specification = factory.specification
+
+        if (
+            not specification.prepared
+            or specification.method_id != TRUSTED_SUDO_METHOD_ID
+            or specification.argv != readiness.command.argv
+            or specification.shell is not False
+            or specification.close_fds is not True
+            or specification.start_new_session is not True
+            or specification.stdin_devnull is not True
+            or specification.stdout_devnull is not True
+            or specification.stderr_devnull is not True
+            or specification.cwd != "/"
+            or specification.root_transition_verified
+            or factory.root_transition_verified
+        ):
+            raise SudoExecutorError(
+                "The sudo process factory returned unsafe launch controls."
+            )
+
+        return specification
+
     def execute(self) -> None:
         """Reject privileged execution until launch integration is tested.
 
@@ -563,8 +774,8 @@ class SudoExecutor:
         - Reject unsupported sudo process arrangements.
         - Terminate launched processes and clean up on failure.
 
-        Neither readiness nor launch-binding validation is sufficient
-        to enable execution.
+        Neither readiness nor launch-specification validation is
+        sufficient to enable execution.
         """
 
         self._preflight.close()
