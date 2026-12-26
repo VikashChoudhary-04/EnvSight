@@ -1,3 +1,4 @@
+
 """Security regression tests for the EnvSight sudo process factory.
 
 Validate the exact, non-executing sudo launch specification.
@@ -14,6 +15,7 @@ Security properties:
 - Embedded NUL characters are rejected.
 - Subprocess settings are fixed and noninteractive.
 - The launch specification is immutable.
+- Invalid execution commands are rejected at construction.
 - No subprocess is created during specification construction.
 - Calling launch() always fails closed.
 - No successful root transition is claimed.
@@ -36,6 +38,7 @@ from envsight.sudo_command_authorization import (
 from envsight.sudo_execution_command import (
     SUDO_EXECUTION_ARGUMENTS,
     SudoExecutionCommand,
+    SudoExecutionCommandError,
 )
 from envsight.sudo_process_factory import (
     SudoProcessFactory,
@@ -310,20 +313,19 @@ def test_rejects_prepared_command_mismatch(
 def test_rejects_invalid_sudo_executable_paths(
     sudo_executable: str,
 ) -> None:
-    """Sudo must be identified by a canonical absolute path."""
+    """Reject invalid sudo paths at command construction.
 
-    command = replace(
-        _command(),
-        sudo_executable=sudo_executable,
-    )
+    SudoExecutionCommand enforces its own executable-path
+    requirements before the process factory receives the command.
 
-    with pytest.raises(
-        SudoProcessFactoryError,
-        match="sudo executable path",
-    ):
-        build_sudo_process_launch_spec(
-            command,
-            _PREPARED_COMMAND,
+    Invalid command objects must never reach specification
+    construction.
+    """
+
+    with pytest.raises(SudoExecutionCommandError):
+        replace(
+            _command(),
+            sudo_executable=sudo_executable,
         )
 
 
@@ -343,22 +345,21 @@ def test_rejects_untrusted_transition_identity(
     target_user: str,
     method_id: str,
 ) -> None:
-    """Only the registered root transition is structurally valid."""
+    """Reject untrusted root-transition identities at construction.
 
-    command = replace(
-        _command(),
-        target_uid=target_uid,
-        target_user=target_user,
-        method_id=method_id,
-    )
+    SudoExecutionCommand validates the registered transition
+    method, target UID, and target username.
 
-    with pytest.raises(
-        SudoProcessFactoryError,
-        match="trusted sudo root transition",
-    ):
-        build_sudo_process_launch_spec(
-            command,
-            _PREPARED_COMMAND,
+    The process factory receives only execution commands that
+    have already satisfied these structural invariants.
+    """
+
+    with pytest.raises(SudoExecutionCommandError):
+        replace(
+            _command(),
+            target_uid=target_uid,
+            target_user=target_user,
+            method_id=method_id,
         )
 
 
