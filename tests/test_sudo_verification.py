@@ -1,4 +1,3 @@
-
 """Tests for EnvSight's noninteractive sudo permission verification.
 
 No test invokes the real sudo executable or attempts privilege escalation.
@@ -13,16 +12,26 @@ Coverage includes:
 - Timeout and process cleanup.
 - Subprocess launch failures.
 - Real subprocess streaming and output overflow.
+- Process-group cleanup after the original leader exits.
+- Descendants retaining inherited stdout and stderr pipes.
+- Missing process groups and repeated cleanup.
+- Protection against signaling the caller's process group.
 - The invariant that policy inspection never verifies root access.
 
 Mock-based tests explicitly select the mock compatibility path.
 Real subprocess tests exercise the production streaming reader.
+
+All real subprocess tests execute harmless Python programs, never sudo.
 """
 
 from __future__ import annotations
 
+import os
+import select
+import signal
 import subprocess
 import sys
+import time
 
 from unittest.mock import MagicMock, patch
 
@@ -98,11 +107,10 @@ def make_process(
 def inspect_with_mock_process(verifier, method, process):
     """Run inspection using the explicit mock compatibility path.
 
-    Patching subprocess.Popen changes the object referenced by
-    isinstance(process, subprocess.Popen) in the implementation.
+    Existing tests replace subprocess.Popen with a MagicMock.
 
-    Therefore, tests must explicitly select the mocked-process path
-    rather than relying on runtime type detection of a patched class.
+    Selecting the mock path explicitly keeps the tests independent
+    of real operating-system pipe descriptors.
     """
 
     with (
@@ -118,6 +126,45 @@ def inspect_with_mock_process(verifier, method, process):
         result = verifier.inspect(method)
 
     return result, popen
+
+
+def _close_process_pipes(process):
+    """Close both output pipes without masking earlier test failures."""
+
+    for stream in (
+        process.stdout,
+        process.stderr,
+    ):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _start_python_process(source):
+    """Launch a harmless Python program in its own process group.
+
+    Tests use the current interpreter rather than sudo or a shell.
+
+    The child receives no standard input and has isolated stdout
+    and stderr pipes.
+    """
+
+    return subprocess.Popen(
+        (
+            sys.executable,
+            "-c",
+            source,
+        ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        start_new_session=True,
+        close_fds=True,
+        cwd="/",
+    )
 
 
 def test_constructor_accepts_valid_limits():
@@ -296,7 +343,7 @@ def test_truncated_output_is_inconclusive(
     sudo_method,
     trusted_executable,
 ):
-    """Oversized output cannot be interpreted as a successful listing."""
+    """Oversized output cannot become a successful listing."""
 
     verifier = SudoPermissionVerifier(
         max_output_bytes=4,
@@ -356,8 +403,6 @@ def test_timeout_is_inconclusive(
     assert result.state == SudoVerificationState.INCONCLUSIVE
     assert result.root_transition_verified is False
 
-    # Cleanup may be requested by the timeout handler and finally block.
-    # The cleanup implementation must be safe to invoke repeatedly.
     assert terminate.call_count >= 1
 
     for call in terminate.call_args_list:
@@ -402,30 +447,12 @@ def test_convenience_function_uses_builtin_method():
 
 
 def test_real_subprocess_output_is_bounded_during_capture():
-    """Exercise streaming capture with a real, nonprivileged subprocess.
+    """Detect output overflow using a real, nonprivileged subprocess."""
 
-    The child writes substantially more data than the configured budget.
-
-    The streaming reader must detect overflow without buffering the
-    complete output.
-    """
-
-    process = subprocess.Popen(
-        (
-            sys.executable,
-            "-c",
-            (
-                "import sys; "
-                "sys.stdout.buffer.write(b'A' * 1000000); "
-                "sys.stdout.flush()"
-            ),
-        ),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        shell=False,
-        start_new_session=True,
-        close_fds=True,
+    process = _start_python_process(
+        "import sys; "
+        "sys.stdout.buffer.write(b'A' * 1000000); "
+        "sys.stdout.flush()"
     )
 
     try:
@@ -441,29 +468,14 @@ def test_real_subprocess_output_is_bounded_during_capture():
 
     finally:
         _terminate_process_group(process)
-
-        if process.stdout is not None:
-            process.stdout.close()
-
-        if process.stderr is not None:
-            process.stderr.close()
+        _close_process_pipes(process)
 
 
 def test_real_subprocess_timeout_is_detected():
-    """Exercise the monotonic deadline using a harmless sleeping child."""
+    """Exercise the monotonic deadline using a sleeping child."""
 
-    process = subprocess.Popen(
-        (
-            sys.executable,
-            "-c",
-            "import time; time.sleep(5)",
-        ),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        shell=False,
-        start_new_session=True,
-        close_fds=True,
+    process = _start_python_process(
+        "import time; time.sleep(5)"
     )
 
     try:
@@ -478,29 +490,14 @@ def test_real_subprocess_timeout_is_detected():
 
     finally:
         _terminate_process_group(process)
-
-        if process.stdout is not None:
-            process.stdout.close()
-
-        if process.stderr is not None:
-            process.stderr.close()
+        _close_process_pipes(process)
 
 
 def test_real_subprocess_small_output_succeeds():
     """Small real-process output should be captured completely."""
 
-    process = subprocess.Popen(
-        (
-            sys.executable,
-            "-c",
-            "print('safe-output')",
-        ),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        shell=False,
-        start_new_session=True,
-        close_fds=True,
+    process = _start_python_process(
+        "print('safe-output')"
     )
 
     try:
@@ -518,9 +515,212 @@ def test_real_subprocess_small_output_succeeds():
 
     finally:
         _terminate_process_group(process)
+        _close_process_pipes(process)
 
-        if process.stdout is not None:
-            process.stdout.close()
 
-        if process.stderr is not None:
-            process.stderr.close()
+def test_cleanup_signals_group_after_leader_exits():
+    """The leader's exit must not prevent group termination.
+
+    Descendants can remain in the original process group after the
+    process that created the group has exited.
+
+    This test verifies that cleanup does not use process.poll() as a
+    reason to skip os.killpg().
+    """
+
+    process = make_process(return_code=0)
+    process.pid = 54321
+
+    with (
+        patch(
+            "envsight.sudo_verification.os.getpgrp",
+            return_value=98765,
+        ),
+        patch(
+            "envsight.sudo_verification.os.killpg",
+        ) as kill_group,
+    ):
+        _terminate_process_group(process)
+
+    kill_group.assert_called_once_with(
+        54321,
+        signal.SIGKILL,
+    )
+
+
+def test_cleanup_rejects_invalid_process_identifiers():
+    """Invalid PIDs must never reach os.killpg()."""
+
+    for invalid_pid in (
+        0,
+        -1,
+        None,
+        True,
+        "12345",
+    ):
+        process = make_process()
+        process.pid = invalid_pid
+
+        with patch(
+            "envsight.sudo_verification.os.killpg",
+        ) as kill_group:
+            _terminate_process_group(process)
+
+        kill_group.assert_not_called()
+
+
+def test_cleanup_never_signals_callers_process_group():
+    """The cleanup helper must protect EnvSight's own process group."""
+
+    process = make_process()
+
+    with (
+        patch(
+            "envsight.sudo_verification.os.getpgrp",
+            return_value=12345,
+        ),
+        patch(
+            "envsight.sudo_verification.os.killpg",
+        ) as kill_group,
+    ):
+        _terminate_process_group(process)
+
+    kill_group.assert_not_called()
+
+
+def test_missing_process_group_is_harmless():
+    """An already-removed process group must not cause an exception."""
+
+    process = make_process()
+
+    with (
+        patch(
+            "envsight.sudo_verification.os.getpgrp",
+            return_value=98765,
+        ),
+        patch(
+            "envsight.sudo_verification.os.killpg",
+            side_effect=ProcessLookupError(),
+        ),
+    ):
+        _terminate_process_group(process)
+
+
+def test_repeated_cleanup_handles_missing_group():
+    """Repeated cleanup requests must tolerate a vanished group."""
+
+    process = make_process()
+
+    with (
+        patch(
+            "envsight.sudo_verification.os.getpgrp",
+            return_value=98765,
+        ),
+        patch(
+            "envsight.sudo_verification.os.killpg",
+            side_effect=[
+                None,
+                ProcessLookupError(),
+            ],
+        ) as kill_group,
+    ):
+        _terminate_process_group(process)
+        _terminate_process_group(process)
+
+    assert kill_group.call_count == 2
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Process-group lifecycle test requires Linux.",
+)
+def test_real_descendant_pipe_is_closed_after_group_cleanup():
+    """Terminate a descendant after its original group leader exits.
+
+    The leader creates a harmless Python descendant. The descendant
+    inherits the leader's stdout and stderr pipes and sleeps.
+
+    The leader prints a readiness marker and exits.
+
+    Although the leader has exited, the inherited pipe remains open
+    while the descendant is alive. Streaming capture therefore reaches
+    its deadline rather than receiving EOF.
+
+    Cleanup must signal the original process group and cause the
+    inherited pipes to close.
+
+    This test never invokes sudo or attempts privilege escalation.
+    """
+
+    source = (
+        "import subprocess, sys\n"
+        "subprocess.Popen(\n"
+        "    [sys.executable, '-c', "
+        "'import time; time.sleep(30)'],\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=sys.stdout,\n"
+        "    stderr=sys.stderr,\n"
+        "    close_fds=True,\n"
+        ")\n"
+        "print('descendant-started', flush=True)\n"
+    )
+
+    process = _start_python_process(source)
+
+    try:
+        capture = _capture_streaming(
+            process,
+            timeout_seconds=1.5,
+            maximum_bytes=1024,
+        )
+
+        assert b"descendant-started" in capture.stdout
+        assert capture.timed_out is True
+        assert capture.output_exceeded is False
+
+        # The leader should have exited normally while the descendant
+        # retained the inherited pipes.
+        assert process.poll() == 0
+
+        _terminate_process_group(process)
+
+        # Both pipe descriptors should reach EOF after the original
+        # process group has been terminated.
+        for stream in (
+            process.stdout,
+            process.stderr,
+        ):
+            assert stream is not None
+
+            deadline = time.monotonic() + 3
+
+            while True:
+                remaining = deadline - time.monotonic()
+
+                assert remaining > 0, (
+                    "Inherited subprocess pipe remained open "
+                    "after process-group cleanup."
+                )
+
+                readable, _, _ = select.select(
+                    [stream],
+                    [],
+                    [],
+                    remaining,
+                )
+
+                assert readable, (
+                    "Inherited subprocess pipe did not close."
+                )
+
+                data = os.read(
+                    stream.fileno(),
+                    4096,
+                )
+
+                if not data:
+                    break
+
+    finally:
+        _terminate_process_group(process)
+        _close_process_pipes(process)
