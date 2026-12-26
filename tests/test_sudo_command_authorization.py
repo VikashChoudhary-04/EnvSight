@@ -1,3 +1,4 @@
+
 """Regression tests for EnvSight's exact-command sudo authorization.
 
 No test invokes the real sudo executable or attempts privilege escalation.
@@ -469,7 +470,7 @@ def test_standalone_profile_blocks_inspection(
 
     policy = InspectionPolicy(
         profile=OperationalProfile.STANDALONE,
-        operation="collect",
+        operation="standalone",
     )
 
     verifier = SudoCommandPermissionVerifier(policy)
