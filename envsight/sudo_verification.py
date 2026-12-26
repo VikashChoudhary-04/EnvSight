@@ -1,35 +1,38 @@
-
 """EnvSight — bounded, noninteractive sudo permission verification.
 
 Inspect sudo policy availability without executing privileged commands.
 
-This module is deliberately separate from transition execution.
-
 Security properties:
 
 - Only the trusted built-in sudo transition method is supported.
-- Executable candidates come exclusively from the trusted method registry.
-- Filesystem trust checks are repeated immediately before inspection.
-- The only permitted command arguments are "-n" and "-l".
+- Executable paths come exclusively from the trusted method registry.
+- Filesystem trust checks are repeated before inspection.
+- The only permitted sudo arguments are "-n" and "-l".
 - No shell, password input, or interactive authentication is used.
 - Standard input is disconnected.
-- Execution time and captured output are bounded.
-- Child processes are terminated on timeout.
-- Raw sudo output is not treated as executable authorization.
-- A successful policy listing never proves root access.
-- Unknown, ambiguous, and failed checks do not become positive grants.
+- Real subprocess output is bounded during capture, not afterward.
+- Execution time is bounded using a monotonic deadline.
+- The subprocess group is terminated on timeout or output overflow.
+- Sudo output is never treated as executable authorization.
+- Successful policy listing never proves root access.
+- Ambiguous and failed checks never become positive grants.
 
-This is an inspection component, not a privilege-escalation executor.
+This module is an inspection component, not a privilege-escalation
+executor. Its caller must enforce the active inspection policy.
 """
 
 from __future__ import annotations
 
+import math
 import os
+import selectors
 import signal
 import subprocess
+import time
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import BinaryIO
 
 from .transition_methods import (
     TransitionMethod,
@@ -42,7 +45,7 @@ from .transition_prerequisites import (
 
 
 class SudoVerificationState(str, Enum):
-    """Classification of a noninteractive sudo policy inspection."""
+    """Classification of noninteractive sudo policy inspection."""
 
     AVAILABLE = "available"
     AUTHENTICATION_REQUIRED = "authentication_required"
@@ -53,13 +56,12 @@ class SudoVerificationState(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class SudoVerificationResult:
-    """Bounded result of inspecting sudo policy availability.
+    """Bounded result of sudo policy inspection.
 
-    AVAILABLE means that the policy-listing command completed successfully.
+    AVAILABLE means that sudo's policy-listing command succeeded.
 
-    It does not mean that any particular privileged command is permitted,
-    that authentication is unnecessary for execution, or that root access
-    has been established.
+    It does not establish exact-command permission, passwordless
+    execution, or an elevated process identity.
     """
 
     method_id: str
@@ -78,28 +80,67 @@ class SudoVerificationResult:
 
     @property
     def root_transition_verified(self) -> bool:
-        """Policy inspection alone never verifies a root transition."""
+        """Policy inspection never verifies a root transition."""
 
         return False
 
 
-def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
-    """Terminate a timed-out inspection process and its process group."""
+@dataclass(frozen=True, slots=True)
+class _CaptureResult:
+    """Internal bounded subprocess-capture outcome."""
 
-    if process.poll() is not None:
-        return
+    stdout: bytes
+    stderr: bytes
+    timed_out: bool = False
+    output_exceeded: bool = False
+
+
+def _terminate_process_group(
+    process: subprocess.Popen[bytes],
+) -> None:
+    """Terminate an unfinished inspection process group.
+
+    The subprocess is created with start_new_session=True, so its PID
+    initially identifies its own process group.
+
+    Never signal the caller's process group.
+    """
 
     try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (OSError, ProcessLookupError):
+        pid = process.pid
+
+        if (
+            not isinstance(pid, int)
+            or isinstance(pid, bool)
+            or pid <= 0
+        ):
+            return
+
+        # A completed group leader may still have descendants.
+        # Avoid signaling a reused process-group identifier.
+        if process.poll() is not None:
+            return
+
+        if pid == os.getpgrp():
+            return
+
         try:
-            process.kill()
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
         except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+        try:
+            process.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
-    try:
-        process.wait(timeout=2)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, TypeError):
+        # Cleanup failures must not produce a successful result.
         pass
 
 
@@ -109,26 +150,218 @@ def _capture_bounded_output(
     *,
     maximum_bytes: int,
 ) -> tuple[str, bool]:
-    """Decode bounded diagnostic output.
+    """Decode output while enforcing a final byte ceiling.
 
-    Sudo diagnostics may contain environment-specific details.
-    Callers must avoid automatically publishing this output in reports.
+    This helper remains available for compatibility with existing
+    tests and callers.
+
+    Real subprocesses are separately bounded during capture.
     """
 
-    combined = stdout + (b"\n" if stdout and stderr else b"") + stderr
+    separator = b"\n" if stdout and stderr else b""
+    combined = stdout + separator + stderr
+
     truncated = len(combined) > maximum_bytes
     bounded = combined[:maximum_bytes]
 
     return bounded.decode("utf-8", errors="replace"), truncated
 
 
+def _capture_streaming(
+    process: subprocess.Popen[bytes],
+    *,
+    timeout_seconds: float,
+    maximum_bytes: int,
+) -> _CaptureResult:
+    """Read real subprocess pipes with a strict aggregate byte ceiling.
+
+    A selector monitors stdout and stderr without allowing either pipe
+    to accumulate unlimited data in Python memory.
+
+    The reader retains at most maximum_bytes plus one overflow byte.
+    Reading an additional byte detects a limit violation.
+
+    Both pipes share the same output budget.
+
+    Timeout and overflow return failure indicators; callers terminate
+    the process group and never interpret partial output as success.
+    """
+
+    if process.stdout is None or process.stderr is None:
+        raise ValueError(
+            "Subprocess stdout and stderr pipes are required."
+        )
+
+    deadline = time.monotonic() + timeout_seconds
+
+    captured: dict[str, bytearray] = {
+        "stdout": bytearray(),
+        "stderr": bytearray(),
+    }
+
+    total_bytes = 0
+
+    with selectors.DefaultSelector() as selector:
+        streams: tuple[tuple[str, BinaryIO], ...] = (
+            ("stdout", process.stdout),
+            ("stderr", process.stderr),
+        )
+
+        for name, stream in streams:
+            descriptor = stream.fileno()
+            os.set_blocking(descriptor, False)
+            selector.register(stream, selectors.EVENT_READ, name)
+
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+
+            if remaining <= 0:
+                return _CaptureResult(
+                    stdout=bytes(captured["stdout"]),
+                    stderr=bytes(captured["stderr"]),
+                    timed_out=True,
+                )
+
+            events = selector.select(timeout=remaining)
+
+            if not events:
+                continue
+
+            for key, _ in events:
+                name = key.data
+                stream = key.fileobj
+
+                # Read only the remaining budget plus one byte.
+                # This prevents a single read from allocating an
+                # arbitrarily large output buffer.
+                read_size = min(
+                    4096,
+                    maximum_bytes - total_bytes + 1,
+                )
+
+                try:
+                    chunk = os.read(stream.fileno(), read_size)
+                except BlockingIOError:
+                    continue
+
+                if not chunk:
+                    selector.unregister(stream)
+                    continue
+
+                available = maximum_bytes - total_bytes
+
+                if len(chunk) > available:
+                    captured[name].extend(chunk[:available])
+
+                    return _CaptureResult(
+                        stdout=bytes(captured["stdout"]),
+                        stderr=bytes(captured["stderr"]),
+                        output_exceeded=True,
+                    )
+
+                captured[name].extend(chunk)
+                total_bytes += len(chunk)
+
+    # Closing stdout/stderr is not sufficient evidence that the child
+    # process has exited. Enforce the same deadline while waiting.
+    remaining = deadline - time.monotonic()
+
+    if remaining <= 0:
+        return _CaptureResult(
+            stdout=bytes(captured["stdout"]),
+            stderr=bytes(captured["stderr"]),
+            timed_out=True,
+        )
+
+    try:
+        process.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        return _CaptureResult(
+            stdout=bytes(captured["stdout"]),
+            stderr=bytes(captured["stderr"]),
+            timed_out=True,
+        )
+
+    return _CaptureResult(
+        stdout=bytes(captured["stdout"]),
+        stderr=bytes(captured["stderr"]),
+    )
+
+
+def _capture_legacy_mock(
+    process: subprocess.Popen[bytes],
+    *,
+    timeout_seconds: float,
+    maximum_bytes: int,
+) -> _CaptureResult:
+    """Compatibility adapter for mocked subprocesses in existing tests.
+
+    Real subprocesses must use _capture_streaming.
+
+    Some existing tests replace Popen with a mock exposing communicate()
+    but without actual operating-system pipes. This adapter preserves
+    those tests without using unbounded communicate() for real children.
+    """
+
+    try:
+        stdout, stderr = process.communicate(
+            timeout=timeout_seconds
+        )
+    except subprocess.TimeoutExpired:
+        return _CaptureResult(
+            stdout=b"",
+            stderr=b"",
+            timed_out=True,
+        )
+
+    if not isinstance(stdout, bytes) or not isinstance(stderr, bytes):
+        raise TypeError(
+            "Mocked subprocess output must contain bytes."
+        )
+
+    separator_size = 1 if stdout and stderr else 0
+    total_size = len(stdout) + len(stderr) + separator_size
+
+    if total_size > maximum_bytes:
+        return _CaptureResult(
+            stdout=stdout[:maximum_bytes],
+            stderr=stderr[:maximum_bytes],
+            output_exceeded=True,
+        )
+
+    return _CaptureResult(
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+
+def _has_real_pipes(
+    process: subprocess.Popen[bytes],
+) -> bool:
+    """Determine whether the subprocess exposes real pipe descriptors.
+
+    The compatibility fallback is intended only for mock objects.
+    A real subprocess with missing pipes must fail closed.
+    """
+
+    if not isinstance(process, subprocess.Popen):
+        return False
+
+    return (
+        process.stdout is not None
+        and process.stderr is not None
+        and callable(getattr(process.stdout, "fileno", None))
+        and callable(getattr(process.stderr, "fileno", None))
+    )
+
+
 class SudoPermissionVerifier:
-    """Inspect the built-in sudo method using a fixed command.
+    """Inspect the built-in sudo method with fixed command arguments.
 
-    The verifier does not accept arbitrary commands or argument lists.
+    The verifier does not accept arbitrary commands, sudo options,
+    executable paths, or shell fragments from callers.
 
-    The result must not be used as a replacement for exact-command
-    authorization or independently verified elevated identity.
+    It does not grant transition authorization.
     """
 
     def __init__(
@@ -140,10 +373,12 @@ class SudoPermissionVerifier:
         if (
             isinstance(timeout_seconds, bool)
             or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
             or not 0 < timeout_seconds <= 15
         ):
             raise ValueError(
-                "Timeout must be greater than zero and at most 15 seconds."
+                "Timeout must be finite, greater than zero, "
+                "and at most 15 seconds."
             )
 
         if (
@@ -162,13 +397,12 @@ class SudoPermissionVerifier:
         self,
         method: TransitionMethod,
     ) -> SudoVerificationResult:
-        """Perform one bounded, noninteractive sudo policy inspection.
+        """Perform bounded, noninteractive sudo policy inspection.
 
-        This method intentionally does not consult operator authorization.
-        The caller must authorize even this inspection under the active
-        assessment policy before invoking it.
+        The caller must enforce the active assessment policy before
+        invoking this method.
 
-        No privilege transition is attempted.
+        This function does not attempt a privilege transition.
         """
 
         if not isinstance(method, TransitionMethod):
@@ -180,14 +414,21 @@ class SudoPermissionVerifier:
             return SudoVerificationResult(
                 method_id=method.identifier,
                 state=SudoVerificationState.DENIED,
-                reason="Method does not match a trusted registry definition.",
+                reason=(
+                    "Method does not match a trusted registry definition."
+                ),
             )
 
-        if method.identifier != "transition.sudo.root" or not method.enabled:
+        if (
+            method.identifier != "transition.sudo.root"
+            or not method.enabled
+        ):
             return SudoVerificationResult(
                 method_id=method.identifier,
                 state=SudoVerificationState.DENIED,
-                reason="Only the enabled built-in sudo method is supported.",
+                reason=(
+                    "Only the enabled built-in sudo method is supported."
+                ),
             )
 
         executable, reason = _select_executable(method)
@@ -199,9 +440,6 @@ class SudoPermissionVerifier:
                 reason=reason,
             )
 
-        # Repeat filesystem checks as close as possible to process launch.
-        # This is not a complete defense against filesystem replacement
-        # races; future execution components require their own checks.
         trusted, reason = _inspect_executable(executable)
 
         if not trusted:
@@ -215,10 +453,8 @@ class SudoPermissionVerifier:
         process: subprocess.Popen[bytes] | None = None
 
         try:
-            # -n: never request interactive authentication.
-            # -l: list permitted commands; do not execute them.
-            #
-            # No shell is involved. Standard input is disconnected.
+            # -n: do not prompt for authentication.
+            # -l: list policy information without running a target command.
             process = subprocess.Popen(
                 (executable, "-n", "-l"),
                 stdin=subprocess.DEVNULL,
@@ -230,77 +466,130 @@ class SudoPermissionVerifier:
                 cwd="/",
             )
 
-            try:
-                stdout, stderr = process.communicate(
-                    timeout=self.timeout_seconds
+            if _has_real_pipes(process):
+                capture = _capture_streaming(
+                    process,
+                    timeout_seconds=self.timeout_seconds,
+                    maximum_bytes=self.max_output_bytes,
                 )
-            except subprocess.TimeoutExpired:
+            elif not isinstance(process, subprocess.Popen):
+                # Compatibility for existing mocked-Popen unit tests.
+                # Production subprocesses never enter this branch.
+                capture = _capture_legacy_mock(
+                    process,
+                    timeout_seconds=self.timeout_seconds,
+                    maximum_bytes=self.max_output_bytes,
+                )
+            else:
+                raise ValueError(
+                    "Real subprocess did not provide required pipes."
+                )
+
+            if capture.timed_out:
                 _terminate_process_group(process)
 
                 return SudoVerificationResult(
                     method_id=method.identifier,
                     state=SudoVerificationState.INCONCLUSIVE,
-                    reason="Sudo policy inspection exceeded its timeout.",
+                    reason=(
+                        "Sudo policy inspection exceeded its timeout."
+                    ),
                     executable=executable,
                 )
 
-        except (OSError, ValueError):
-            if process is not None:
+            if capture.output_exceeded:
                 _terminate_process_group(process)
 
+                output, _ = _capture_bounded_output(
+                    capture.stdout,
+                    capture.stderr,
+                    maximum_bytes=self.max_output_bytes,
+                )
+
+                return SudoVerificationResult(
+                    method_id=method.identifier,
+                    state=SudoVerificationState.INCONCLUSIVE,
+                    reason=(
+                        "Sudo policy output exceeded the configured limit."
+                    ),
+                    executable=executable,
+                    return_code=process.returncode,
+                    output=output,
+                    output_truncated=True,
+                )
+
+            output, truncated = _capture_bounded_output(
+                capture.stdout,
+                capture.stderr,
+                maximum_bytes=self.max_output_bytes,
+            )
+
+            if truncated:
+                return SudoVerificationResult(
+                    method_id=method.identifier,
+                    state=SudoVerificationState.INCONCLUSIVE,
+                    reason=(
+                        "Sudo policy output exceeded the configured limit."
+                    ),
+                    executable=executable,
+                    return_code=process.returncode,
+                    output=output,
+                    output_truncated=True,
+                )
+
+            if process.returncode == 0:
+                return SudoVerificationResult(
+                    method_id=method.identifier,
+                    state=SudoVerificationState.AVAILABLE,
+                    reason=(
+                        "Noninteractive sudo policy listing succeeded. "
+                        "Exact-command permission and root access "
+                        "remain unverified."
+                    ),
+                    executable=executable,
+                    return_code=process.returncode,
+                    output=output,
+                )
+
             return SudoVerificationResult(
                 method_id=method.identifier,
                 state=SudoVerificationState.INCONCLUSIVE,
-                reason="Sudo policy inspection could not be started.",
-                executable=executable,
-            )
-
-        output, truncated = _capture_bounded_output(
-            stdout,
-            stderr,
-            maximum_bytes=self.max_output_bytes,
-        )
-
-        # A truncated listing cannot be safely interpreted as complete.
-        if truncated:
-            return SudoVerificationResult(
-                method_id=method.identifier,
-                state=SudoVerificationState.INCONCLUSIVE,
-                reason="Sudo policy output exceeded the configured limit.",
-                executable=executable,
-                return_code=process.returncode,
-                output=output,
-                output_truncated=True,
-            )
-
-        if process.returncode == 0:
-            return SudoVerificationResult(
-                method_id=method.identifier,
-                state=SudoVerificationState.AVAILABLE,
                 reason=(
-                    "Noninteractive sudo policy listing succeeded. "
-                    "Exact-command permission and root access remain unverified."
+                    "Noninteractive sudo policy inspection did not "
+                    "succeed. Authentication requirements or policy "
+                    "denial could not be established reliably."
                 ),
                 executable=executable,
                 return_code=process.returncode,
                 output=output,
             )
 
-        # Sudo diagnostics differ between distributions, configurations,
-        # locales, and authentication modules. Do not infer exact command
-        # permissions from a nonzero exit code.
-        return SudoVerificationResult(
-            method_id=method.identifier,
-            state=SudoVerificationState.INCONCLUSIVE,
-            reason=(
-                "Noninteractive sudo policy inspection did not succeed. "
-                "Authentication requirements or policy denial could not "
-                "be established reliably."
-            ),
-            executable=executable,
-            return_code=process.returncode,
-            output=output,
-        )
+        except (OSError, ValueError, TypeError):
+            if process is not None:
+                _terminate_process_group(process)
+
+            return SudoVerificationResult(
+                method_id=method.identifier,
+                state=SudoVerificationState.INCONCLUSIVE,
+                reason=(
+                    "Sudo policy inspection could not be completed safely."
+                ),
+                executable=executable,
+            )
+
+        finally:
+            if process is not None:
+                # The process is normally reaped by the streaming reader.
+                # On error, ensure it cannot remain running.
+                if process.poll() is None:
+                    _terminate_process_group(process)
+
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
 
 
 def inspect_builtin_sudo(
@@ -308,10 +597,9 @@ def inspect_builtin_sudo(
     timeout_seconds: float = 5.0,
     max_output_bytes: int = 16384,
 ) -> SudoVerificationResult:
-    """Convenience inspection for the trusted built-in sudo method.
+    """Inspect the trusted built-in sudo method.
 
-    The caller remains responsible for enforcing the active inspection
-    policy before invoking this function.
+    The caller remains responsible for enforcing assessment policy.
     """
 
     registry = build_default_transition_registry()
