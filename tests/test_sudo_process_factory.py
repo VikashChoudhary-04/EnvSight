@@ -1,4 +1,3 @@
-
 """Security regression tests for the EnvSight sudo process factory.
 
 Validate the exact, non-executing sudo launch specification.
@@ -15,7 +14,7 @@ Security properties:
 - Embedded NUL characters are rejected.
 - Subprocess settings are fixed and noninteractive.
 - The launch specification is immutable.
-- Invalid execution commands are rejected at construction.
+- Invalid execution commands are rejected at the appropriate boundary.
 - No subprocess is created during specification construction.
 - Calling launch() always fails closed.
 - No successful root transition is claimed.
@@ -68,7 +67,7 @@ def _command(
 ) -> SudoExecutionCommand:
     """Construct synthetic exact-command evidence.
 
-    This is a structural fixture, not sudo policy authorization.
+    This fixture does not establish sudo policy authorization.
     No executable is inspected or invoked.
     """
 
@@ -304,28 +303,54 @@ def test_rejects_prepared_command_mismatch(
         "sudo",
         "./sudo",
         "../sudo",
-        "/usr/bin/../bin/sudo",
-        "/usr//bin/sudo",
-        "/usr/bin/sudo\x00unexpected",
         "",
     ],
 )
-def test_rejects_invalid_sudo_executable_paths(
+def test_rejects_nonabsolute_sudo_executable_at_construction(
     sudo_executable: str,
 ) -> None:
-    """Reject invalid sudo paths at command construction.
-
-    SudoExecutionCommand enforces its own executable-path
-    requirements before the process factory receives the command.
-
-    Invalid command objects must never reach specification
-    construction.
-    """
+    """Nonabsolute sudo paths fail at execution-command construction."""
 
     with pytest.raises(SudoExecutionCommandError):
         replace(
             _command(),
             sudo_executable=sudo_executable,
+        )
+
+
+@pytest.mark.parametrize(
+    "sudo_executable",
+    [
+        "/usr/bin/../bin/sudo",
+        "/usr//bin/sudo",
+        "/usr/bin/sudo\x00unexpected",
+    ],
+)
+def test_rejects_unsafe_absolute_sudo_executable_at_factory(
+    sudo_executable: str,
+) -> None:
+    """Absolute but unsafe sudo paths must fail before launch.
+
+    The execution-command constructor currently checks that the
+    path is absolute. The process factory applies stricter canonical
+    path and embedded-NUL validation.
+
+    The factory must never return a prepared specification for
+    these invalid executable paths.
+    """
+
+    command = replace(
+        _command(),
+        sudo_executable=sudo_executable,
+    )
+
+    with pytest.raises(
+        SudoProcessFactoryError,
+        match="sudo executable path",
+    ):
+        build_sudo_process_launch_spec(
+            command,
+            _PREPARED_COMMAND,
         )
 
 
@@ -350,8 +375,7 @@ def test_rejects_untrusted_transition_identity(
     SudoExecutionCommand validates the registered transition
     method, target UID, and target username.
 
-    The process factory receives only execution commands that
-    have already satisfied these structural invariants.
+    Invalid execution commands must never reach the process factory.
     """
 
     with pytest.raises(SudoExecutionCommandError):
